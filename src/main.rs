@@ -1,5 +1,6 @@
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
+use mempalace_rs::backups;
 use mempalace_rs::benchmarks::babilong::Babilong;
 use mempalace_rs::benchmarks::beam::BeamBenchmark;
 use mempalace_rs::benchmarks::judge::MockJudge;
@@ -7,10 +8,49 @@ use mempalace_rs::benchmarks::ruler::Ruler;
 use mempalace_rs::benchmarks::struct_mem::StructMemEval;
 use mempalace_rs::benchmarks::Benchmark;
 use mempalace_rs::config::MempalaceConfig;
-use mempalace_rs::knowledge_graph::KnowledgeGraph;
+use mempalace_rs::entity_registry::EntityRegistry;
+use mempalace_rs::exporter::{self, ExportFormat};
+use mempalace_rs::hallways;
+use mempalace_rs::i18n::{self, Locale};
+use mempalace_rs::instructions_cli::{self, Instruction, InstructionsCli};
+use mempalace_rs::models::{DetectedEntity, EntityType, Wing};
+use mempalace_rs::project_scanner;
+use mempalace_rs::room_detector_local;
 use mempalace_rs::searcher::Searcher;
 use mempalace_rs::storage::Storage;
+use mempalace_rs::sync::{self, OrphanSyncOptions, SyncMode, SyncOptions};
 use mempalace_rs::vector_storage::VectorStorage;
+use rusqlite::{Connection, OpenFlags};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+const VECTOR_DIMS: usize = 384;
+
+fn vectors_db_path(config: &MempalaceConfig) -> PathBuf {
+    config.config_dir.join("vectors.db")
+}
+
+fn vectors_index_path(config: &MempalaceConfig) -> PathBuf {
+    config.config_dir.join("vectors.usearch")
+}
+
+fn palace_db_path(config: &MempalaceConfig) -> PathBuf {
+    let p_path = Path::new(&config.palace_path);
+    if p_path.is_dir() {
+        p_path.join("palace.db")
+    } else {
+        p_path.to_path_buf()
+    }
+}
+
+fn knowledge_db_path(config: &MempalaceConfig) -> PathBuf {
+    config.config_dir.join("knowledge.db")
+}
+
+fn default_backup_dir(config: &MempalaceConfig) -> PathBuf {
+    config.config_dir.join("backups")
+}
 
 #[derive(Parser)]
 #[command(
@@ -32,18 +72,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    #[command(about = "Detect rooms from your folder structure")]
-    Init { dir: String },
+    #[command(about = "Detect rooms and entities from your folder structure")]
+    Init {
+        dir: String,
+        #[arg(
+            short,
+            long,
+            help = "Auto-accept detected rooms and entities (non-interactive)"
+        )]
+        yes: bool,
+        #[arg(long, help = "Run project mining automatically after init completes")]
+        auto_mine: bool,
+        #[arg(
+            long,
+            help = "Comma-separated language code(s) for CLI locale (e.g. en, es, fr, de, pt-BR, zh-CN, ja, ru, be)"
+        )]
+        lang: Option<String>,
+        #[arg(
+            long,
+            help = "Explicitly disable LLM-assisted refinement (offline/local only)"
+        )]
+        no_llm: bool,
+    },
     #[command(about = "Mine files into the palace")]
     Mine {
         dir: String,
-        #[arg(short, long, help = "Ingest mode: project or convos")]
+        #[arg(short, long, help = "Ingest mode: projects (alias: project) or convos")]
         mode: Option<String>,
         #[arg(short, long, help = "Wing to tag with")]
         wing: Option<String>,
         #[arg(long, help = "Disable gitignore filtering")]
         no_gitignore: bool,
-        #[arg(long, help = "Pass paths that bypass the filter")]
+        #[arg(
+            long,
+            help = "Include ignored files (currently disables .gitignore filtering for this run)"
+        )]
         include_ignored: bool,
         #[arg(short, long, help = "Override the author metadata")]
         agent: Option<String>,
@@ -62,18 +125,55 @@ enum Commands {
         #[arg(short = 'n', long, help = "Number of results", default_value_t = 5)]
         results: usize,
     },
+    #[command(about = "Rebuild the vector index from SQLite metadata")]
+    Repair {
+        #[arg(long, help = "Repair mode: rebuild-index (default) or legacy")]
+        mode: Option<String>,
+        #[arg(
+            long,
+            help = "Create a zip backup before repairing (default: on)",
+            conflicts_with = "no_backup"
+        )]
+        backup: bool,
+        #[arg(long, help = "Skip creating a backup before repairing")]
+        no_backup: bool,
+        #[arg(long, help = "Directory for pre-repair backups")]
+        backup_dir: Option<PathBuf>,
+        #[arg(long, help = "Preview repair actions without modifying the palace")]
+        dry_run: bool,
+    },
     #[command(
-        about = "Iterate over all entries in palace.db and re-index them into vector storage"
+        name = "repair-status",
+        about = "Compare SQLite drawer counts against the HNSW index (read-only)"
     )]
-    Repair,
-    #[command(about = "Output system prompts for init, search, mine, and status")]
-    Instructions,
+    RepairStatus {
+        #[arg(long, help = "Emit status report as JSON")]
+        json: bool,
+    },
+    #[command(
+        name = "integrity-check",
+        about = "Run read-only SQLite PRAGMA quick_check on palace databases"
+    )]
+    IntegrityCheck {
+        #[arg(long, help = "Force a fresh check (always executed in this engine)")]
+        force: bool,
+        #[arg(long, help = "Emit integrity report as JSON")]
+        json: bool,
+    },
+    #[command(about = "Manage and output system instruction prompts")]
+    Instructions {
+        #[command(subcommand)]
+        action: Option<InstructionsCommands>,
+    },
     #[command(about = "Compress drawers using AAAK Dialect (~30x reduction)")]
     Compress {
         #[arg(short, long)]
         wing: Option<String>,
     },
-    #[command(about = "Show L0 + L1 wake-up context (~600-900 tokens)")]
+    #[command(
+        alias = "wake-up",
+        about = "Show L0 + L1 wake-up context (~600-900 tokens)"
+    )]
     Wakeup {
         #[arg(short, long)]
         wing: Option<String>,
@@ -82,6 +182,64 @@ enum Commands {
     Split { dir: String },
     #[command(about = "Show what has been filed")]
     Status,
+    #[command(about = "Export palace memories as Markdown tree, JSON, or CSV")]
+    Export {
+        output: String,
+        #[arg(
+            short,
+            long,
+            default_value = "markdown",
+            help = "Export format: markdown (default), json, or csv"
+        )]
+        format: String,
+        #[arg(short, long, help = "Filter by wing")]
+        wing: Option<String>,
+        #[arg(short, long, help = "Filter by room")]
+        room: Option<String>,
+    },
+    #[command(about = "Create, list, restore, or prune palace zip backups")]
+    Backup {
+        #[command(subcommand)]
+        action: BackupCommands,
+    },
+    #[command(about = "Prune drawers for missing/gitignored files, or merge two palaces")]
+    Sync {
+        #[arg(help = "Optional project root to scope orphan checking")]
+        dir: Option<String>,
+        #[arg(short, long, help = "Limit orphan sync to one wing")]
+        wing: Option<String>,
+        #[arg(long, help = "Additional project root (repeatable)")]
+        root: Vec<PathBuf>,
+        #[arg(long, help = "Preview only (default)", conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(
+            long,
+            help = "Apply deletions or merges (overrides --dry-run; orphan mode requires --wing or a root)"
+        )]
+        apply: bool,
+        #[arg(long, help = "Emit sync report as JSON")]
+        json: bool,
+        #[arg(long, help = "Source palace directory for two-palace merge mode")]
+        merge_from: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Destination palace directory for merge mode (defaults to config_dir)"
+        )]
+        dest: Option<PathBuf>,
+        #[arg(long, help = "One-way merge (source -> dest) in merge mode")]
+        one_way: bool,
+        #[arg(
+            long,
+            default_value = "combined",
+            help = "Merge comparison mode: content, source, or combined"
+        )]
+        mode: String,
+    },
+    #[command(about = "List, compute, or delete within-wing entity hallways")]
+    Hallways {
+        #[command(subcommand)]
+        action: Option<HallwaysCommands>,
+    },
     #[command(about = "Semantic deduplication. Merges similar memories.")]
     Prune {
         #[arg(short, long, default_value_t = 0.85)]
@@ -114,6 +272,107 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum InstructionsCommands {
+    #[command(about = "Output init instructions")]
+    Init,
+    #[command(about = "Output search instructions, or search templates if a query is given")]
+    Search { query: Option<String> },
+    #[command(about = "Output mine instructions")]
+    Mine,
+    #[command(about = "Output help instructions")]
+    Help,
+    #[command(about = "Output status instructions")]
+    Status,
+    #[command(about = "Output audit instructions")]
+    Audit,
+    #[command(about = "List saved and built-in instructions")]
+    List,
+    #[command(about = "Save or update a named instruction template")]
+    Save {
+        name: String,
+        #[arg(long, conflicts_with = "file", help = "Inline instruction text")]
+        content: Option<String>,
+        #[arg(long, help = "Read instruction text from a file")]
+        file: Option<PathBuf>,
+        #[arg(long, help = "Optional description")]
+        description: Option<String>,
+        #[arg(long, value_delimiter = ',', help = "Comma-separated tags")]
+        tags: Option<Vec<String>>,
+    },
+    #[command(
+        alias = "render",
+        alias = "show",
+        about = "Render a saved instruction template (or built-in instruction) by name"
+    )]
+    Use { name: String },
+    #[command(about = "Delete a saved instruction template")]
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum BackupCommands {
+    #[command(about = "Create a timestamped zip backup of the palace directory")]
+    Create {
+        #[arg(long, help = "Directory to write the backup archive into")]
+        output_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value_t = backups::DEFAULT_MAX_BACKUPS,
+            help = "Maximum backups to keep (0 disables pruning)"
+        )]
+        max_backups: usize,
+    },
+    #[command(about = "List existing backup archives")]
+    List {
+        #[arg(long, help = "Directory containing backup archives")]
+        backup_dir: Option<PathBuf>,
+    },
+    #[command(about = "Restore a palace directory from a backup zip archive")]
+    Restore {
+        backup_path: PathBuf,
+        #[arg(long, help = "Target palace directory (defaults to config_dir)")]
+        target: Option<PathBuf>,
+        #[arg(long, help = "Allow restoring into a non-empty directory")]
+        force: bool,
+    },
+    #[command(about = "Delete oldest backup archives beyond the retention limit")]
+    Prune {
+        #[arg(long, help = "Directory containing backup archives")]
+        backup_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value_t = backups::DEFAULT_MAX_BACKUPS,
+            help = "Maximum backups to retain"
+        )]
+        keep: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum HallwaysCommands {
+    #[command(about = "List persisted hallways")]
+    List {
+        #[arg(short, long, help = "Filter by wing")]
+        wing: Option<String>,
+        #[arg(long, help = "Emit hallways as JSON")]
+        json: bool,
+    },
+    #[command(about = "Compute and persist entity co-occurrence hallways for a wing")]
+    Build {
+        #[arg(short, long, help = "Wing to scan")]
+        wing: String,
+        #[arg(
+            long,
+            default_value_t = 2,
+            help = "Minimum co-occurrence count to create a hallway"
+        )]
+        min_count: usize,
+    },
+    #[command(about = "Delete a persisted hallway by id")]
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
 pub enum BenchCommands {
     #[command(about = "Run RULER benchmark (Multi-Needle & Aggregation)")]
     Ruler {
@@ -134,6 +393,567 @@ pub enum BenchCommands {
     Beam,
 }
 
+fn open_storage(config: &MempalaceConfig) -> Result<Storage> {
+    let db_path = palace_db_path(config);
+    Storage::new(db_path.to_str().unwrap_or("palace.db")).map_err(Into::into)
+}
+
+fn apply_lang_flag(lang: Option<&str>) -> Option<Locale> {
+    let raw = lang?;
+    let mut selected = None;
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match Locale::from_code(part) {
+            Some(locale) => {
+                if selected.is_none() {
+                    i18n::set_locale(locale);
+                    selected = Some(locale);
+                }
+            }
+            None => {
+                eprintln!(
+                    "  [WARN] Unsupported locale '{}' ignored (supported: en, es, fr, de, pt-BR, zh-CN, ja, ru, be).",
+                    part
+                );
+            }
+        }
+    }
+    selected
+}
+
+async fn handle_init(
+    dir: String,
+    yes: bool,
+    auto_mine: bool,
+    lang: Option<String>,
+    no_llm: bool,
+    config: &MempalaceConfig,
+) -> Result<()> {
+    let project_path = Path::new(&dir);
+    if !project_path.exists() || !project_path.is_dir() {
+        return Err(anyhow!(
+            "Directory does not exist or is not a directory: {}",
+            dir
+        ));
+    }
+    let canonical_dir = project_path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve directory: {}", dir))?;
+
+    let active_locale = apply_lang_flag(lang.as_deref());
+    if no_llm {
+        println!("  Local-only mode enabled (--no-llm); no external LLM calls will be made.");
+    }
+    if let Some(locale) = active_locale {
+        println!("  CLI locale set to: {}", locale.as_str());
+    }
+
+    let (rooms, room_source) = room_detector_local::detect_rooms_local(&canonical_dir)?;
+    let total_files = room_detector_local::count_files(&canonical_dir);
+    let scan = project_scanner::scan_project(&canonical_dir)?;
+
+    let fallback_wing = canonical_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general")
+        .to_string();
+    let existing_room_cfg = room_detector_local::load_room_config(&canonical_dir)?;
+    let wing_name = existing_room_cfg
+        .as_ref()
+        .and_then(|c| c.wing.clone())
+        .or_else(|| scan.projects.first().map(|p| p.name.clone()))
+        .unwrap_or(fallback_wing);
+
+    room_detector_local::print_proposed_structure(&wing_name, &rooms, total_files, &room_source);
+
+    let storage = open_storage(config)?;
+
+    if yes {
+        let yaml_path = if existing_room_cfg.is_none() {
+            let saved = room_detector_local::save_config(&canonical_dir, Some(&wing_name), &rooms)?;
+            println!("  ✓ Saved room configuration to {}", saved.display());
+            Some(saved)
+        } else {
+            println!(
+                "  ✓ Keeping existing room configuration in {}",
+                canonical_dir.display()
+            );
+            None
+        };
+
+        let _ = storage.add_wing(&Wing {
+            name: wing_name.clone(),
+            r#type: "project".to_string(),
+            keywords: vec![],
+        });
+
+        let registry_path = config.config_dir.join("entity_registry.json");
+        let mut registry = EntityRegistry::new(Some(registry_path.clone()))?;
+        let detected = scan.to_detected_entities(50, 50);
+        for entity in &detected {
+            registry.register_entity(entity);
+        }
+        if detected.is_empty() {
+            registry.register_entity(&DetectedEntity {
+                name: wing_name.clone(),
+                unique_id: None,
+                r#type: EntityType::Project,
+                confidence: 1.0,
+                signals: vec!["init".to_string()],
+                aliases: vec![],
+                relationship: None,
+            });
+        }
+        registry.save()?;
+
+        let people: Vec<String> = scan.people.iter().map(|p| p.name.clone()).collect();
+        let mut projects: Vec<String> = scan.projects.iter().map(|p| p.name.clone()).collect();
+        if projects.is_empty() {
+            projects.push(wing_name.clone());
+        }
+        let wings = vec![wing_name.clone()];
+        mempalace_rs::onboarding::bootstrap_files(
+            &people,
+            &projects,
+            &wings,
+            Some(config.config_dir.clone()),
+        )?;
+
+        println!(
+            "  ✓ Initialized {} (wing: {}, rooms: {}, entities: {})",
+            canonical_dir.display(),
+            wing_name,
+            rooms.len(),
+            detected.len()
+        );
+        if yaml_path.is_some() {
+            println!(
+                "  ✓ Bootstrapped palace files in {}",
+                config.config_dir.display()
+            );
+        }
+    } else if std::io::stdin().is_terminal() {
+        mempalace_rs::onboarding::run_onboarding()?;
+    } else {
+        return Err(anyhow!(
+            "Non-interactive terminal detected. Re-run with `mempalace init {} --yes` to accept detected rooms and entities automatically.",
+            dir
+        ));
+    }
+
+    if auto_mine {
+        let options = mempalace_rs::miner::MineOptions {
+            wing_override: Some(wing_name.clone()),
+            no_gitignore: false,
+            agent: None,
+            limit: None,
+            dry_run: false,
+        };
+        mempalace_rs::miner::mine_project(
+            canonical_dir.to_str().unwrap_or(&dir),
+            &storage,
+            config,
+            options,
+        )
+        .await?;
+        println!(
+            "  ✓ Auto-mined {} into wing {}",
+            canonical_dir.display(),
+            wing_name
+        );
+    }
+
+    Ok(())
+}
+
+fn handle_repair_status(config: &MempalaceConfig, json: bool) -> Result<()> {
+    let db_path = vectors_db_path(config);
+    let idx_path = vectors_index_path(config);
+    let palace_path = palace_db_path(config);
+
+    let sqlite_exists = db_path.exists();
+    let index_exists = idx_path.exists();
+
+    let (sqlite_count, sqlite_error) = if sqlite_exists {
+        match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => {
+                match conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get::<_, i64>(0)) {
+                    Ok(n) => (Some(n as u64), None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
+            }
+            Err(e) => (None, Some(e.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    let (index_size, index_capacity, index_error) = if index_exists {
+        let opts = usearch::IndexOptions {
+            dimensions: VECTOR_DIMS,
+            metric: usearch::MetricKind::Cos,
+            quantization: usearch::ScalarKind::F32,
+            connectivity: 16,
+            expansion_add: 128,
+            expansion_search: 64,
+            ..Default::default()
+        };
+        match usearch::Index::new(&opts) {
+            Ok(idx) => match idx_path.to_str() {
+                Some(s) => match idx.load(s) {
+                    Ok(()) => (Some(idx.size()), Some(idx.capacity()), None),
+                    Err(e) => (None, None, Some(e.to_string())),
+                },
+                None => (None, None, Some("Non-UTF8 index path".to_string())),
+            },
+            Err(e) => (None, None, Some(e.to_string())),
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let wings_count: Option<u64> = if palace_path.exists() {
+        Connection::open_with_flags(&palace_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM wings", [], |r| r.get::<_, i64>(0))
+                    .ok()
+            })
+            .map(|n| n as u64)
+    } else {
+        None
+    };
+
+    let status = match (sqlite_count, index_size, &sqlite_error, &index_error) {
+        (_, _, Some(_), _) | (_, _, _, Some(_)) => "error",
+        (None, None, _, _) => "empty",
+        (Some(0), None, _, _) => "healthy",
+        (Some(_), None, _, _) => "index_missing",
+        (Some(s), Some(i), _, _) if s == i as u64 => "healthy",
+        (Some(_), Some(_), _, _) => "mismatch",
+        (None, Some(0), _, _) => "healthy",
+        (None, Some(_), _, _) => "sqlite_missing",
+    };
+
+    let healthy = matches!(status, "healthy" | "empty");
+
+    if json {
+        let payload = serde_json::json!({
+            "status": status,
+            "healthy": healthy,
+            "vectors_db": db_path,
+            "vectors_db_exists": sqlite_exists,
+            "sqlite_memories": sqlite_count,
+            "sqlite_error": sqlite_error,
+            "vectors_index": idx_path,
+            "vectors_index_exists": index_exists,
+            "index_size": index_size,
+            "index_capacity": index_capacity,
+            "index_error": index_error,
+            "palace_db": palace_path,
+            "wings": wings_count,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("\n  Repair Status (read-only)");
+        println!("  {}", "─".repeat(28));
+        println!("  Status:          {}", status);
+        println!(
+            "  SQLite DB:       {} ({})",
+            db_path.display(),
+            match sqlite_count {
+                Some(n) => format!("{n} memories"),
+                None if sqlite_error.is_some() => format!("error: {}", sqlite_error.unwrap()),
+                None => "missing".to_string(),
+            }
+        );
+        println!(
+            "  HNSW Index:      {} ({})",
+            idx_path.display(),
+            match (index_size, index_capacity) {
+                (Some(sz), Some(cap)) => format!("{sz} elements, capacity {cap}"),
+                _ if index_error.is_some() => format!("error: {}", index_error.unwrap()),
+                _ => "missing".to_string(),
+            }
+        );
+        if let Some(w) = wings_count {
+            println!("  Wings (palace):  {}", w);
+        }
+        if !healthy {
+            println!("\n  Run `mempalace repair` to rebuild the vector index from SQLite.");
+        }
+        println!();
+    }
+
+    if !healthy {
+        return Err(anyhow!("Repair status check reported '{}'", status));
+    }
+    Ok(())
+}
+
+fn handle_integrity_check(config: &MempalaceConfig, _force: bool, json: bool) -> Result<()> {
+    let candidates = vec![
+        ("vectors.db", vectors_db_path(config)),
+        ("palace.db", palace_db_path(config)),
+        ("knowledge.db", knowledge_db_path(config)),
+    ];
+
+    let mut checks = Vec::new();
+    let mut all_ok = true;
+
+    for (label, path) in candidates {
+        if !path.exists() {
+            checks.push(serde_json::json!({
+                "name": label,
+                "path": path,
+                "exists": false,
+                "ok": true,
+                "messages": [],
+            }));
+            continue;
+        }
+
+        let (ok, messages) =
+            match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                Ok(conn) => match conn.prepare("PRAGMA quick_check;") {
+                    Ok(mut stmt) => {
+                        let rows = stmt
+                            .query_map([], |r| r.get::<_, String>(0))
+                            .and_then(|it| it.collect::<rusqlite::Result<Vec<_>>>());
+                        match rows {
+                            Ok(msgs) => {
+                                let ok = msgs.len() == 1 && msgs[0].eq_ignore_ascii_case("ok");
+                                (ok, msgs)
+                            }
+                            Err(e) => (false, vec![format!("PRAGMA quick_check failed: {e}")]),
+                        }
+                    }
+                    Err(e) => (false, vec![format!("PRAGMA quick_check failed: {e}")]),
+                },
+                Err(e) => (false, vec![format!("Failed to open read-only: {e}")]),
+            };
+
+        if !ok {
+            all_ok = false;
+        }
+        checks.push(serde_json::json!({
+            "name": label,
+            "path": path,
+            "exists": true,
+            "ok": ok,
+            "messages": messages,
+        }));
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": all_ok,
+                "checks": checks,
+            }))?
+        );
+    } else {
+        println!("\n  SQLite Integrity Check (read-only)");
+        println!("  {}", "─".repeat(34));
+        for check in &checks {
+            let name = check["name"].as_str().unwrap_or("db");
+            let path = check["path"].as_str().unwrap_or("");
+            if !check["exists"].as_bool().unwrap_or(false) {
+                println!("  {name}: skipped (not found at {path})");
+            } else if check["ok"].as_bool().unwrap_or(false) {
+                println!("  {name}: ok ({path})");
+            } else {
+                println!("  {name}: FAILED ({path})");
+                if let Some(msgs) = check["messages"].as_array() {
+                    for m in msgs {
+                        println!("    - {}", m.as_str().unwrap_or(""));
+                    }
+                }
+            }
+        }
+        println!();
+    }
+
+    if !all_ok {
+        return Err(anyhow!(
+            "One or more databases failed SQLite integrity-check"
+        ));
+    }
+    Ok(())
+}
+
+fn handle_instructions(
+    action: Option<InstructionsCommands>,
+    config: &MempalaceConfig,
+) -> Result<()> {
+    let cli = InstructionsCli::new(config);
+    match action {
+        None => {
+            println!("{}", instructions_cli::builtin_summary());
+        }
+        Some(InstructionsCommands::Init) => {
+            println!("{}", cli.resolve("init")?.unwrap_or_default());
+        }
+        Some(InstructionsCommands::Mine) => {
+            println!("{}", cli.resolve("mine")?.unwrap_or_default());
+        }
+        Some(InstructionsCommands::Help) => {
+            println!("{}", cli.resolve("help")?.unwrap_or_default());
+        }
+        Some(InstructionsCommands::Status) => {
+            println!("{}", cli.resolve("status")?.unwrap_or_default());
+        }
+        Some(InstructionsCommands::Audit) => {
+            println!("{}", cli.resolve("audit")?.unwrap_or_default());
+        }
+        Some(InstructionsCommands::Search { query: None }) => {
+            println!("{}", cli.resolve("search")?.unwrap_or_default());
+        }
+        Some(InstructionsCommands::Search { query: Some(q) }) => {
+            let saved = cli.search(&q)?;
+            let builtins = InstructionsCli::search_builtins(&q);
+            if saved.is_empty() && builtins.is_empty() {
+                println!("No instructions matching '{}'.", q);
+            } else {
+                for inst in saved {
+                    println!(
+                        "[saved] {}{}\n{}\n",
+                        inst.name,
+                        inst.description
+                            .as_deref()
+                            .map(|d| format!(" — {d}"))
+                            .unwrap_or_default(),
+                        inst.content
+                    );
+                }
+                for (name, text) in builtins {
+                    println!("[builtin] {name}\n{text}\n");
+                }
+            }
+        }
+        Some(InstructionsCommands::List) => {
+            let saved = cli.list()?;
+            println!("Built-in instructions:");
+            for name in instructions_cli::BUILTIN_INSTRUCTION_NAMES {
+                println!("  - {name}");
+            }
+            println!("\nSaved instruction templates ({}):", saved.len());
+            for name in saved {
+                println!("  - {name}");
+            }
+        }
+        Some(InstructionsCommands::Save {
+            name,
+            content,
+            file,
+            description,
+            tags,
+        }) => {
+            let text = match (content, file) {
+                (Some(c), None) => c,
+                (None, Some(path)) => std::fs::read_to_string(&path).with_context(|| {
+                    format!("Failed to read instruction file {}", path.display())
+                })?,
+                (None, None) => {
+                    return Err(anyhow!(
+                        "Provide either --content or --file when saving an instruction"
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(anyhow!("Provide only one of --content or --file"));
+                }
+            };
+            let mut inst = Instruction::new(name.clone(), text);
+            if let Some(desc) = description {
+                inst = inst.with_description(desc);
+            }
+            if let Some(t) = tags {
+                inst = inst.with_tags(t);
+            }
+            cli.save(&inst)?;
+            println!(
+                "  ✓ Saved instruction '{}'",
+                InstructionsCli::sanitize_name(&name)
+            );
+        }
+        Some(InstructionsCommands::Use { name }) => match cli.resolve(&name)? {
+            Some(text) => println!("{text}"),
+            None => return Err(anyhow!("Instruction '{}' not found", name)),
+        },
+        Some(InstructionsCommands::Delete { name }) => {
+            if cli.delete(&name)? {
+                println!("  ✓ Deleted instruction '{}'", name);
+            } else {
+                return Err(anyhow!("Saved instruction '{}' not found", name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_backup(action: BackupCommands, config: &MempalaceConfig) -> Result<()> {
+    match action {
+        BackupCommands::Create {
+            output_dir,
+            max_backups,
+        } => {
+            let dest = output_dir.unwrap_or_else(|| default_backup_dir(config));
+            let max = (max_backups > 0).then_some(max_backups);
+            let report = backups::create_backup(&config.config_dir, &dest, max)?;
+            println!(
+                "  ✓ Created backup {} ({} files, {} bytes)",
+                report.backup_path.display(),
+                report.files,
+                report.bytes
+            );
+            if !report.pruned.is_empty() {
+                println!("  Pruned {} older backup(s).", report.pruned.len());
+            }
+        }
+        BackupCommands::List { backup_dir } => {
+            let dir = backup_dir.unwrap_or_else(|| default_backup_dir(config));
+            let list = backups::list_backups(&dir, backups::DEFAULT_BACKUP_PREFIX)?;
+            if list.is_empty() {
+                println!("No backups found in {}", dir.display());
+            } else {
+                for info in list {
+                    println!(
+                        "{}  {:>10} bytes  {}",
+                        info.created_at,
+                        info.bytes,
+                        info.path.display()
+                    );
+                }
+            }
+        }
+        BackupCommands::Restore {
+            backup_path,
+            target,
+            force,
+        } => {
+            let dest = target.unwrap_or_else(|| config.config_dir.clone());
+            let report = backups::restore_backup(&backup_path, &dest, force)?;
+            println!(
+                "  ✓ Restored {} files ({} bytes) to {}",
+                report.files,
+                report.bytes,
+                dest.display()
+            );
+        }
+        BackupCommands::Prune { backup_dir, keep } => {
+            let dir = backup_dir.unwrap_or_else(|| default_backup_dir(config));
+            let removed = backups::prune_backups(&dir, keep, backups::DEFAULT_BACKUP_PREFIX)?;
+            println!(
+                "  ✓ Pruned {} backup(s) from {}",
+                removed.len(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run_app(cli: Cli) -> Result<()> {
     if std::env::var("MEMPALACE_TEST_MODE").is_ok() {
         return Ok(());
@@ -144,46 +964,62 @@ async fn run_app(cli: Cli) -> Result<()> {
         config.palace_path = p;
     }
 
-    // Determine storage database path
-    let p_path = std::path::Path::new(&config.palace_path);
-    let storage_path = if p_path.is_dir() {
-        p_path.join("palace.db").to_string_lossy().to_string()
-    } else {
-        config.palace_path.clone()
-    };
-
-    let storage = Storage::new(&storage_path)?;
-    let searcher = Searcher::new(config.clone());
-    let kg_path = config.config_dir.join("knowledge.db");
-    let _kg = KnowledgeGraph::new(kg_path.to_str().unwrap_or("knowledge.db"))?;
-
     match cli.command {
-        Commands::Init { dir: _ } => {
-            mempalace_rs::onboarding::run_onboarding()?;
+        Commands::Init {
+            dir,
+            yes,
+            auto_mine,
+            lang,
+            no_llm,
+        } => {
+            handle_init(dir, yes, auto_mine, lang, no_llm, &config).await?;
         }
         Commands::Mine {
             dir,
             mode,
             wing,
             no_gitignore,
-            include_ignored: _,
+            include_ignored,
             agent,
             limit,
             dry_run,
         } => {
-            let m = mode.unwrap_or_else(|| "project".to_string());
-            if m == "convos" {
-                mempalace_rs::convo_miner::mine_convos(&dir, &storage, &config, wing.as_deref())
+            let storage = open_storage(&config)?;
+            let m = mode.unwrap_or_else(|| "projects".to_string());
+            match m.to_ascii_lowercase().as_str() {
+                "convos" => {
+                    if include_ignored {
+                        eprintln!("  [WARN] --include-ignored has no effect in convos mode.");
+                    }
+                    mempalace_rs::convo_miner::mine_convos(
+                        &dir,
+                        &storage,
+                        &config,
+                        wing.as_deref(),
+                    )
                     .await?;
-            } else {
-                let options = mempalace_rs::miner::MineOptions {
-                    wing_override: wing,
-                    no_gitignore,
-                    agent,
-                    limit,
-                    dry_run,
-                };
-                mempalace_rs::miner::mine_project(&dir, &storage, &config, options).await?;
+                }
+                "project" | "projects" => {
+                    if include_ignored && !no_gitignore {
+                        println!(
+                            "  Note: --include-ignored disables .gitignore filtering for this run (path-scoped allowlists require miner.rs MineOptions support)."
+                        );
+                    }
+                    let options = mempalace_rs::miner::MineOptions {
+                        wing_override: wing,
+                        no_gitignore: no_gitignore || include_ignored,
+                        agent,
+                        limit,
+                        dry_run,
+                    };
+                    mempalace_rs::miner::mine_project(&dir, &storage, &config, options).await?;
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Unknown mine mode '{}'. Supported modes: projects (alias: project), convos.",
+                        other
+                    ));
+                }
             }
             println!("  ✓ Successfully mined {} in {} mode", dir, m);
         }
@@ -193,40 +1029,90 @@ async fn run_app(cli: Cli) -> Result<()> {
             room,
             results,
         } => {
+            let searcher = Searcher::new(config.clone());
             let result = searcher.search(&query, wing, room, results).await?;
             println!("{}", result);
         }
-        Commands::Repair => {
+        Commands::Repair {
+            mode,
+            backup,
+            no_backup,
+            backup_dir,
+            dry_run,
+        } => {
+            let repair_mode = mode.unwrap_or_else(|| "rebuild-index".to_string());
+            match repair_mode.to_ascii_lowercase().as_str() {
+                "rebuild-index" | "legacy" => {}
+                other => {
+                    return Err(anyhow!(
+                        "Unsupported repair mode '{}'. Supported modes in this engine: rebuild-index, legacy.",
+                        other
+                    ));
+                }
+            }
+            let do_backup = backup || !no_backup;
+            let bdir = backup_dir.unwrap_or_else(|| default_backup_dir(&config));
+            if dry_run {
+                let db_path = vectors_db_path(&config);
+                let count = if db_path.exists() {
+                    Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .ok()
+                        .and_then(|c| {
+                            c.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get::<_, i64>(0))
+                                .ok()
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                println!(
+                    "  [DRY RUN] Would rebuild {} from {} memories in {} (backup: {}).",
+                    vectors_index_path(&config).display(),
+                    count,
+                    db_path.display(),
+                    if do_backup {
+                        format!("yes -> {}", bdir.display())
+                    } else {
+                        "no".to_string()
+                    }
+                );
+                return Ok(());
+            }
+            if do_backup && config.config_dir.exists() {
+                let report = backups::create_backup(
+                    &config.config_dir,
+                    &bdir,
+                    Some(backups::DEFAULT_MAX_BACKUPS),
+                )?;
+                println!(
+                    "  ✓ Pre-repair backup written to {} ({} files)",
+                    report.backup_path.display(),
+                    report.files
+                );
+            }
+            let storage = open_storage(&config)?;
             storage.repair(&config).await?;
         }
-        Commands::Instructions => {
-            let instructions = r#"
-System Prompts for AI Agents
-============================
-
-INIT:
-You are an AI with a structured memory palace. Use `mempalace_init` or `mempalace_add_drawer` to store critical information you need to remember across sessions.
-
-SEARCH:
-Use `mempalace_search` to query your temporal knowledge graph and vector database. Rely on exact keywords when possible.
-
-MINE:
-To ingest large codebases or transcripts, trigger `mempalace mine <DIR>`.
-
-STATUS:
-Call `mempalace_status` periodically to understand your context window budget and the current AAAK compression ratio.
-            "#;
-            println!("{}", instructions.trim());
+        Commands::RepairStatus { json } => {
+            handle_repair_status(&config, json)?;
+        }
+        Commands::IntegrityCheck { force, json } => {
+            handle_integrity_check(&config, force, json)?;
+        }
+        Commands::Instructions { action } => {
+            handle_instructions(action, &config)?;
         }
         Commands::Compress { wing } => {
+            let storage = open_storage(&config)?;
             storage.compress_drawers(&config, wing).await?;
         }
         Commands::Wakeup { wing } => {
+            let searcher = Searcher::new(config.clone());
             let result = searcher.wake_up(wing).await?;
             println!("{}", result);
         }
         Commands::Split { dir } => {
-            let path = std::path::Path::new(&dir);
+            let path = Path::new(&dir);
             if path.is_file() {
                 mempalace_rs::split_mega_files::split_mega_file(
                     path,
@@ -249,13 +1135,160 @@ Call `mempalace_status` periodically to understand your context window budget an
             }
         }
         Commands::Status => {
+            let storage = open_storage(&config)?;
             storage.status(&config).await?;
         }
+        Commands::Export {
+            output,
+            format,
+            wing,
+            room,
+        } => {
+            let fmt = ExportFormat::from_str(&format)?;
+            let db_path = vectors_db_path(&config);
+            let stats = exporter::export_from_sqlite(
+                &db_path,
+                &output,
+                fmt,
+                wing.as_deref(),
+                room.as_deref(),
+            )?;
+            println!(
+                "  ✓ Exported {} drawer(s) across {} wing(s) and {} room(s) as {} to {}",
+                stats.drawers, stats.wings, stats.rooms, fmt, output
+            );
+        }
+        Commands::Backup { action } => {
+            handle_backup(action, &config)?;
+        }
+        Commands::Sync {
+            dir,
+            wing,
+            root,
+            dry_run: _,
+            apply,
+            json,
+            merge_from,
+            dest,
+            one_way,
+            mode,
+        } => {
+            let is_dry_run = !apply;
+            if let Some(src_dir) = merge_from {
+                let dst_dir = dest.unwrap_or_else(|| config.config_dir.clone());
+                let sync_mode = SyncMode::from_str(&mode)?;
+                let options = SyncOptions {
+                    dry_run: is_dry_run,
+                    two_way: !one_way,
+                    mode: sync_mode,
+                };
+                let report = sync::sync_palace_dirs(&src_dir, &dst_dir, &options)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "kind": "merge",
+                            "dry_run": report.dry_run,
+                            "source_total": report.source_total,
+                            "dest_total": report.dest_total,
+                            "copied_to_dest": report.copied_to_dest,
+                            "copied_to_source": report.copied_to_source,
+                            "skipped_dest": report.skipped_dest,
+                            "skipped_source": report.skipped_source,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "  {} Palace merge ({}): source={}, dest={}, to_dest={}, to_source={}",
+                        if report.dry_run { "[DRY RUN]" } else { "✓" },
+                        if options.two_way {
+                            "two-way"
+                        } else {
+                            "one-way"
+                        },
+                        report.source_total,
+                        report.dest_total,
+                        report.copied_to_dest,
+                        report.copied_to_source
+                    );
+                }
+            } else {
+                let mut roots = root;
+                if let Some(d) = dir {
+                    roots.push(PathBuf::from(d));
+                }
+                let db_path = vectors_db_path(&config);
+                let idx_path = vectors_index_path(&config);
+                let options = OrphanSyncOptions {
+                    wing,
+                    roots,
+                    dry_run: is_dry_run,
+                };
+                let report = sync::prune_orphans(&db_path, Some(&idx_path), &options)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "  {} Orphan sync: scanned={}, orphans={}, deleted={}",
+                        if report.dry_run { "[DRY RUN]" } else { "✓" },
+                        report.scanned,
+                        report.orphans.len(),
+                        report.deleted
+                    );
+                    for orphan in &report.orphans {
+                        println!(
+                            "    [{}] #{} {}/{}: {}",
+                            orphan.reason, orphan.id, orphan.wing, orphan.room, orphan.source_file
+                        );
+                    }
+                    if report.dry_run && !report.orphans.is_empty() {
+                        println!(
+                            "\n  Pass --apply (with --wing or a project root) to delete these drawers."
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Hallways { action } => match action.unwrap_or(HallwaysCommands::List {
+            wing: None,
+            json: false,
+        }) {
+            HallwaysCommands::List { wing, json } => {
+                let list = hallways::list_hallways(&config, wing.as_deref());
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if list.is_empty() {
+                    println!("No hallways found.");
+                } else {
+                    for h in list {
+                        println!("{}  [{}]  {}", h.id, h.wing, h.label);
+                    }
+                }
+            }
+            HallwaysCommands::Build { wing, min_count } => {
+                let vs = VectorStorage::new(vectors_db_path(&config), vectors_index_path(&config))?;
+                let created = hallways::compute_hallways_for_wing(&config, &wing, &vs, min_count)?;
+                println!(
+                    "  ✓ Computed {} hallway(s) for wing '{}' (min_count={})",
+                    created.len(),
+                    wing,
+                    min_count
+                );
+            }
+            HallwaysCommands::Delete { id } => {
+                if hallways::delete_hallway(&config, &id)? {
+                    println!("  ✓ Deleted hallway '{}'", id);
+                } else {
+                    return Err(anyhow!("Hallway '{}' not found", id));
+                }
+            }
+        },
         Commands::Prune {
             threshold,
             dry_run,
             wing,
         } => {
+            let storage = open_storage(&config)?;
             let report = storage
                 .prune_memories(&config, threshold, dry_run, wing)
                 .await?;
@@ -270,6 +1303,12 @@ Call `mempalace_status` periodically to understand your context window budget an
             println!();
         }
         Commands::McpServer => {
+            let _storage = open_storage(&config)?;
+            let _kg = mempalace_rs::knowledge_graph::KnowledgeGraph::new(
+                knowledge_db_path(&config)
+                    .to_str()
+                    .unwrap_or("knowledge.db"),
+            )?;
             mempalace_rs::mcp_server::run_mcp_server().await?;
         }
         Commands::WriteRouting {
@@ -359,7 +1398,16 @@ mod tests {
     #[tokio::test]
     async fn test_main_init() {
         setup();
-        let cli = Cli::parse_from(["mempalace", "init", "/tmp"]);
+        let cli = Cli::parse_from([
+            "mempalace",
+            "init",
+            "/tmp",
+            "--yes",
+            "--auto-mine",
+            "--lang",
+            "en",
+            "--no-llm",
+        ]);
         assert!(run_app(cli).await.is_ok());
     }
 
@@ -368,5 +1416,25 @@ mod tests {
         setup();
         let cli = Cli::parse_from(["mempalace", "search", "test"]);
         assert!(run_app(cli).await.is_ok());
+    }
+
+    #[test]
+    fn test_cli_parses_new_aliases_and_subcommands() {
+        assert!(Cli::try_parse_from(["mempalace", "wake-up"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "wakeup"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "mine", ".", "--mode", "projects"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "mine", ".", "--mode", "project"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "export", "out", "--format", "json"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "sync", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "sync", "--apply", "--wing", "w"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "sync", "--dry-run", "--apply"]).is_err());
+        assert!(Cli::try_parse_from(["mempalace", "repair-status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "integrity-check", "--force"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "backup", "create"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "backup", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "hallways", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "hallways", "build", "--wing", "w"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "instructions", "search", "foo"]).is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "instructions", "use", "foo"]).is_ok());
     }
 }
