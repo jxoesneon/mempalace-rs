@@ -1,0 +1,12 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Compare SQLite FTS5 with exact vector search for MemPalace indexing."
+    },
+    {
+      "role": "model",
+      "content": "FTS5 handles exact identifiers and error codes while HNSW vectors capture semantic similarity."
+    }
+  ]
+}
