@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-26
+
+### Changed
+
+- **MCP server migrated to `rmcp` 3.10** (thanks to @sunnsurf, #21): the hand-rolled JSON-RPC stdio loop is replaced by an `rmcp` `ServerHandler`. The server speaks MCP `2026-07-28` (stateless, lifecycle carried in per-request `_meta`) and still serves `2024-11-05` through `2025-11-25` clients via the `initialize` handshake; a client asking for `2026-07-28` in `initialize` falls back to `2025-11-25`. `server/discover` advertises all supported revisions.
+- **Tool failures now return `isError: true` results** so the model can see them, instead of JSON-RPC `-32603` errors. An unknown tool name remains a `-32602` error.
+- The 10 MB message limit and the 4-call concurrency limit are preserved; an oversized message is answered with `-32600 Invalid Request` and the session continues. A host that closes stdin before any lifecycle starts now causes a clean exit.
+- Removed the unused `mcp_rs` dependency (and its `warp`/`hyper`/`tungstenite` tree).
+- Bumped `rustls` 0.23.45 -> 0.23.46 (#22).
+
+## [0.5.1] - 2026-10-03
+
+### Fixed
+
+- **crates.io publish pipeline repaired**: upgraded all dependencies (including `fastembed` 7.1, `quick-xml` 0.42, `zip` 8.6, `rand` 0.10), dropped the vendored `core2` patch that made the crate unpublishable, and resolved all clippy warnings.
+
 ## [0.5.0] - 2026-05-01
 
 ### Added
