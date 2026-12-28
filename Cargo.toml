@@ -64,6 +64,15 @@ hyper = { version = "1.7.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.16", features = ["tokio", "server-auto", "service"] }
 tower-service = { version = "0.3.3" }
 
+# Optional external vector-service clients. These are never part of the
+# offline-first default build.
+postgres = { version = "0.19.14", optional = true }
+
+[features]
+default = []
+qdrant = []
+pgvector = ["dep:postgres"]
+
 [[bin]]
 name = "update-benchmarks"
 path = "scripts/update_benchmarks.rs"

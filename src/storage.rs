@@ -473,43 +473,8 @@ impl MemoryStack {
     pub async fn repair(&self, config: &MempalaceConfig) -> Result<()> {
         let mut vs = open_vector_storage(config)?;
 
-        println!("  Rebuilding usearch index from SQLite metadata...");
-        let mut stmt = vs.db.prepare("SELECT id, text_content FROM memories")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        let opts = usearch::IndexOptions {
-            dimensions: 384,
-            metric: usearch::MetricKind::Cos,
-            quantization: usearch::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            ..Default::default()
-        };
-        let new_index = usearch::Index::new(&opts)
-            .map_err(|e| anyhow!("usearch index creation failed: {e}"))?;
-
-        let mut count = 0;
-        for row in rows {
-            let (id, text) = row?;
-            let vector = vs.embed_single(&text)?;
-
-            let needed = new_index.size() + 1;
-            if needed > new_index.capacity() {
-                let new_cap = (needed * 2).max(64);
-                new_index
-                    .reserve(new_cap)
-                    .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-            }
-            new_index
-                .add(id as u64, &vector)
-                .map_err(|e| anyhow!("usearch add failed: {e}"))?;
-            count += 1;
-        }
-
-        vs.index = new_index;
+        println!("  Rebuilding vectors from SQLite metadata...");
+        let count = vs.rebuild_vectors()?;
         vs.save_index_for_config(config)?;
 
         println!(
@@ -530,43 +495,8 @@ impl Storage {
     pub async fn repair(&self, config: &MempalaceConfig) -> Result<()> {
         let mut vs = open_vector_storage(config)?;
 
-        println!("  Rebuilding usearch index from SQLite metadata...");
-        let mut stmt = vs.db.prepare("SELECT id, text_content FROM memories")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        let opts = usearch::IndexOptions {
-            dimensions: 384,
-            metric: usearch::MetricKind::Cos,
-            quantization: usearch::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            ..Default::default()
-        };
-        let new_index = usearch::Index::new(&opts)
-            .map_err(|e| anyhow!("usearch index creation failed: {e}"))?;
-
-        let mut count = 0;
-        for row in rows {
-            let (id, text) = row?;
-            let vector = vs.embed_single(&text)?;
-
-            let needed = new_index.size() + 1;
-            if needed > new_index.capacity() {
-                let new_cap = (needed * 2).max(64);
-                new_index
-                    .reserve(new_cap)
-                    .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-            }
-            new_index
-                .add(id as u64, &vector)
-                .map_err(|e| anyhow!("usearch add failed: {e}"))?;
-            count += 1;
-        }
-
-        vs.index = new_index;
+        println!("  Rebuilding vectors from SQLite metadata...");
+        let count = vs.rebuild_vectors()?;
         vs.save_index_for_config(config)?;
 
         println!(
@@ -699,17 +629,16 @@ impl Storage {
 
             let vec = vs.embed_single(&record.text_content)?;
             let neighbors = vs
-                .index
-                .search(&vec, 10)
+                .vector_search(&vec, 10)
                 .map_err(|e| anyhow!("Search failed: {e}"))?;
 
             let mut cluster = Vec::new();
             cluster.push(record.clone());
             processed.insert(id);
 
-            for i in 0..neighbors.keys.len() {
-                let neighbor_id = neighbors.keys[i] as i64;
-                let distance = neighbors.distances[i];
+            for neighbor in neighbors {
+                let neighbor_id = neighbor.key as i64;
+                let distance = neighbor.distance;
 
                 if distance < (1.0 - threshold) && !processed.contains(&neighbor_id) {
                     if let Ok(neighbor_rec) = vs.get_memory_by_id(neighbor_id) {

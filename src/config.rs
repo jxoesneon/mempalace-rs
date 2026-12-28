@@ -122,6 +122,8 @@ pub struct MempalaceConfig {
     pub config_dir: PathBuf,
     pub palace_path: String,
     pub collection_name: String,
+    #[serde(default = "default_vector_backend")]
+    pub vector_backend: String,
     pub topic_wings: Vec<String>,
     pub hall_keywords: HashMap<String, Vec<String>>,
     pub people_map: HashMap<String, String>,
@@ -184,6 +186,12 @@ pub struct MempalaceConfig {
 
 fn default_embedding_model() -> String {
     DEFAULT_EMBEDDING_MODEL.into()
+}
+
+fn default_vector_backend() -> String {
+    crate::vector_backend::VectorBackendKind::DEFAULT
+        .as_str()
+        .into()
 }
 
 fn default_embedding_device() -> String {
@@ -307,6 +315,7 @@ impl Default for MempalaceConfig {
             config_dir,
             palace_path,
             collection_name: DEFAULT_COLLECTION_NAME.to_string(),
+            vector_backend: default_vector_backend(),
             topic_wings: default_topic_wings(),
             hall_keywords: default_hall_keywords(),
             people_map: HashMap::new(),
@@ -454,6 +463,7 @@ impl MempalaceConfig {
             config_dir: dir,
             palace_path,
             collection_name: DEFAULT_COLLECTION_NAME.to_string(),
+            vector_backend: default_vector_backend(),
             topic_wings: default_topic_wings(),
             hall_keywords: default_hall_keywords(),
             people_map: HashMap::new(),
@@ -661,6 +671,21 @@ impl MempalaceConfig {
         Ok(())
     }
 
+    /// Resolve the configured vector backend identifier into its normalized kind.
+    /// The raw value is stored as a string so invalid configuration can be
+    /// reported by the backend factory instead of being silently ignored.
+    pub fn vector_backend_kind(&self) -> anyhow::Result<crate::vector_backend::VectorBackendKind> {
+        self.vector_backend.parse()
+    }
+
+    /// Returns the normalized vector backend identifier, or the raw configured
+    /// value when it is not recognized.
+    pub fn vector_backend_name(&self) -> String {
+        self.vector_backend_kind()
+            .map(|kind| kind.as_str().to_string())
+            .unwrap_or_else(|_| self.vector_backend.trim().to_ascii_lowercase())
+    }
+
     /// True when the configured embedding model selects the OpenAI-compatible
     /// HTTP provider rather than a local fastembed model.
     pub fn uses_openai_compat_embedder(&self) -> bool {
@@ -728,6 +753,13 @@ impl MempalaceConfig {
                     if let Some(name) = file_config.get("collection_name").and_then(|v| v.as_str())
                     {
                         self.collection_name = name.to_string();
+                    }
+                    if let Some(backend) = file_config
+                        .get("vector_backend")
+                        .or_else(|| file_config.get("backend"))
+                        .and_then(|v| v.as_str())
+                    {
+                        self.vector_backend = backend.trim().to_ascii_lowercase();
                     }
                     if let Some(policy) = file_config
                         .get("write_routing_policy")
@@ -924,6 +956,9 @@ impl MempalaceConfig {
         }
         if let Some(val) = first_env(&["MEMPALACE_COLLECTION_NAME"]) {
             self.collection_name = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_VECTOR_BACKEND", "MEMPALACE_BACKEND"]) {
+            self.vector_backend = val.to_ascii_lowercase();
         }
         if let Some(val) = first_env(&["MEMPALACE_EMBEDDER_MODEL", "MEMPALACE_EMBEDDING_MODEL"]) {
             self.embedding_model = val.to_ascii_lowercase();
