@@ -32,17 +32,18 @@ fn default_backup_dir(config: &MempalaceConfig) -> PathBuf {
 }
 
 fn normalize_wing_name(name: &str) -> String {
-    let mut slug: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '_' | '.' | '\'') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let mut slug = String::new();
+    let mut in_invalid_run = false;
+    for c in name.to_lowercase().chars() {
+        let c = if c == ' ' || c == '-' { '_' } else { c };
+        if c.is_alphanumeric() || matches!(c, '_' | '.' | '\'') {
+            slug.push(c);
+            in_invalid_run = false;
+        } else if !in_invalid_run {
+            slug.push('_');
+            in_invalid_run = true;
+        }
+    }
     while slug.contains("..") {
         slug = slug.replace("..", ".");
     }
@@ -1465,6 +1466,10 @@ mod tests {
     #[test]
     fn test_project_wing_fallback_normalizes_directory_name() {
         assert_eq!(normalize_wing_name("My-Project Name"), "my_project_name");
+        assert_eq!(normalize_wing_name("my..app"), "my.app");
+        assert_eq!(normalize_wing_name("o'brien"), "o'brien");
+        assert_eq!(normalize_wing_name("C++ Tool"), "c__tool");
+        assert_eq!(normalize_wing_name("+project"), "project");
         assert_eq!(fallback_project_wing("/"), "general");
     }
 }
