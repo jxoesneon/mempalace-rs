@@ -51,7 +51,7 @@ struct Args {
     config_dir: Option<PathBuf>,
 }
 
-struct LightMcpServer {
+pub(crate) struct LightMcpServer {
     config: MempalaceConfig,
     searcher: Searcher,
     kg: Mutex<KnowledgeGraph>,
@@ -247,7 +247,7 @@ fn temporal_bucket_key(value: &str, end: bool) -> String {
 }
 
 impl LightMcpServer {
-    fn new(config: MempalaceConfig, read_only: bool) -> Result<Self> {
+    pub(crate) fn new(config: MempalaceConfig, read_only: bool) -> Result<Self> {
         fs::create_dir_all(&config.config_dir)?;
         let kg_path = config.knowledge_db_path();
         let kg = KnowledgeGraph::new(kg_path.to_str().unwrap_or("knowledge.db"))?;
@@ -1318,7 +1318,7 @@ impl LightMcpServer {
         })
     }
 
-    async fn handle_line(&self, line: &str) -> Option<Value> {
+    pub(crate) async fn handle_line(&self, line: &str) -> Option<Value> {
         let request: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {

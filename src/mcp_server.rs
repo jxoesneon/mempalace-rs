@@ -467,8 +467,8 @@ impl McpServer {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_test(config: MempalaceConfig) -> Self {
+    #[doc(hidden)]
+    pub fn new_test(config: MempalaceConfig) -> Self {
         let _ = fs::create_dir_all(&config.config_dir);
         let _ = config.ensure_palace_dirs();
         let searcher = Arc::new(Searcher::new(config.clone()));
