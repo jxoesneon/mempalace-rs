@@ -16,17 +16,12 @@ const VECTOR_WEIGHT: f32 = 0.6;
 const BM25_WEIGHT: f32 = 0.4;
 
 /// Candidate retrieval strategy. Names match upstream `candidate_strategy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SearchStrategy {
+    #[default]
     Vector,
     Lexical,
     Union,
-}
-
-impl Default for SearchStrategy {
-    fn default() -> Self {
-        Self::Vector
-    }
 }
 
 impl FromStr for SearchStrategy {
@@ -400,7 +395,9 @@ pub fn merge_union_hits(
             let mut previous_score: Option<f32> = None;
             let mut previous_rank = 0usize;
             for (position, (index, score)) in bm25_order.into_iter().enumerate() {
-                let rank = if previous_score.is_some_and(|previous| previous == score) {
+                let rank = if previous_score
+                    .is_some_and(|previous| previous.to_bits() == score.to_bits())
+                {
                     previous_rank
                 } else {
                     position + 1

@@ -428,10 +428,8 @@ impl VectorStorage {
     }
 
     fn apply_max_distance(records: &mut Vec<MemoryRecord>, max_distance: Option<f32>) {
-        if let Some(cutoff) = max_distance {
-            if cutoff > 0.0 {
-                records.retain(|record| 1.0 - record.score <= cutoff);
-            }
+        if let Some(cutoff) = max_distance.filter(|cutoff| *cutoff > 0.0) {
+            records.retain(|record| 1.0 - record.score <= cutoff);
         }
     }
 
@@ -564,7 +562,7 @@ impl VectorStorage {
             return Ok(vec![]);
         }
 
-        let candidate_set: std::collections::HashSet<u64> = candidate_ids.iter().cloned().collect();
+        let candidate_set: std::collections::HashSet<u64> = candidate_ids.iter().copied().collect();
         let results = self
             .index
             .filtered_search(&query_vector, limit, |key: u64| {
@@ -679,7 +677,7 @@ impl VectorStorage {
             return Ok(vec![]);
         }
 
-        let candidate_set: std::collections::HashSet<u64> = candidate_ids.iter().cloned().collect();
+        let candidate_set: std::collections::HashSet<u64> = candidate_ids.iter().copied().collect();
         let results = self
             .index
             .filtered_search(&query_vector, limit, |key: u64| {

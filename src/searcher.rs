@@ -282,17 +282,16 @@ impl Searcher {
                         }
                     };
                     lexical_distances.insert(id, distance);
-                    if !vector_ids.contains(&id) {
-                        if cutoff.is_some_and(|cutoff| distance.is_some_and(|d| d > cutoff)) {
-                            continue;
-                        }
-                        // Upstream keeps a lexical candidate whose distance is
-                        // unavailable and marks it as a fallback; the vector cutoff
-                        // is deterministic for every candidate that has a distance.
-                        admitted_lexical.push(hit);
-                    } else {
-                        admitted_lexical.push(hit);
+                    let vector_path_missing = !vector_ids.contains(&id);
+                    if vector_path_missing
+                        && cutoff.is_some_and(|cutoff| distance.is_some_and(|d| d > cutoff))
+                    {
+                        continue;
                     }
+                    // Upstream keeps a lexical candidate whose distance is
+                    // unavailable and marks it as a fallback; the vector cutoff
+                    // is deterministic for every candidate that has a distance.
+                    admitted_lexical.push(hit);
                 }
 
                 Ok(merge_union_hits(
