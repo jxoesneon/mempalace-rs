@@ -8,6 +8,7 @@
 
 extern crate self as mempalace_rs;
 
+pub mod artifacts;
 pub mod backups;
 pub mod benchmark;
 pub mod benchmarks;
@@ -29,12 +30,14 @@ pub mod embedder_openai;
 pub mod embedding;
 pub mod entity_detector;
 pub mod entity_registry;
+pub mod events;
 pub mod exporter;
 pub mod extractor;
 pub mod fact_checker;
 pub mod format_miner;
 pub mod general_extractor;
 pub mod hallways;
+pub mod hlc;
 pub mod hooks_cli;
 pub mod i18n;
 pub mod instructions_cli;
@@ -44,6 +47,7 @@ pub mod llm_client;
 pub mod llm_refine;
 pub mod maintenance;
 pub mod mcp_server;
+pub mod mesh_sync;
 pub mod migrate;
 pub mod miner;
 pub mod models;

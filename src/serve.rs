@@ -6,12 +6,11 @@
 //! `/mcp` reuses the full Rust MCP JSON-RPC dispatcher, while `/mcp/light`
 //! reuses the lightweight three-tool implementation added for upstream parity.
 //!
-//! `/logstream/stream` is intentionally minimal in this tranche: it emits an
-//! initial capability/heartbeat event and SSE keep-alives. Mesh/logstream
-//! replication events are a later parity slot; clients must treat the stream
-//! as heartbeat-only for now.
+//! `/logstream/stream` emits durable coordination events after an optional
+//! cursor and then tails live appends, with SSE keep-alives. `/sync/*` exposes
+//! the RFC 004 pull-based anti-entropy surface for peer replicas.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,13 +20,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use futures::StreamExt;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
@@ -41,6 +39,7 @@ use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 
 use crate::config::MempalaceConfig;
+use crate::events::EventFilter;
 use crate::mcp_server::McpServer;
 
 #[allow(dead_code)]
@@ -524,12 +523,206 @@ async fn light_mcp_endpoint(
     json_rpc_response(response.map(|value| value.to_string()))
 }
 
-async fn logstream_stream(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Response {
+fn sync_rejected_or_unauthorized(state: &ServeState, headers: &HeaderMap) -> Option<Response> {
+    if request_rejected(state, headers) {
+        return Some(forbidden());
+    }
+    if !authorized(headers, &state.token) {
+        return Some(unauthorized());
+    }
+    None
+}
+
+async fn sync_version_vector(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = sync_rejected_or_unauthorized(&state, &headers) {
+        return response;
+    }
+    let ls = state.full_mcp.logstream();
+    let version_vector = match ls.version_vector() {
+        Ok(vector) => vector,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error": err.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let profile = state.full_mcp.node_profile();
+    let profiles = state
+        .full_mcp
+        .mesh_estate()
+        .profiles_snapshot(ls.replica_id(), &profile);
+    axum::Json(json!({
+        "replica_id": ls.replica_id(),
+        "version_vector": version_vector,
+        "profile": profile,
+        "profiles": profiles,
+    }))
+    .into_response()
+}
+
+async fn sync_ops(
+    State(state): State<Arc<ServeState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(response) = sync_rejected_or_unauthorized(&state, &headers) {
+        return response;
+    }
+    let origin = query.get("origin").cloned().unwrap_or_default();
+    let after = match query
+        .get("after")
+        .map(String::as_str)
+        .unwrap_or("0")
+        .parse::<i64>()
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": "after must be an integer"})),
+            )
+                .into_response()
+        }
+    };
+    let limit = match query
+        .get("limit")
+        .map(String::as_str)
+        .unwrap_or("500")
+        .parse::<usize>()
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": "limit must be an integer"})),
+            )
+                .into_response()
+        }
+    };
+    match state.full_mcp.logstream().list_ops(&origin, after, limit) {
+        Ok(events) => {
+            let count = events.len();
+            axum::Json(json!({
+                "origin": origin,
+                "events": events,
+                "count": count,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn sync_artifact(
+    State(state): State<Arc<ServeState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some(response) = sync_rejected_or_unauthorized(&state, &headers) {
+        return response;
+    }
+    let artifact_id = query.get("id").cloned().unwrap_or_default();
+    match state.full_mcp.logstream().get_artifact(&artifact_id) {
+        Ok(Some(artifact)) => axum::Json(json!({"artifact": artifact})).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("artifact {artifact_id:?} not found")})),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn sync_peers(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = sync_rejected_or_unauthorized(&state, &headers) {
+        return response;
+    }
+    match state.full_mcp.mempalace_mesh_peers().await {
+        Ok(payload) => axum::Json(payload).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+struct LogstreamSseState {
+    ls: crate::events::Logstream,
+    filter: EventFilter,
+    cursor: Option<String>,
+    pending: std::collections::VecDeque<Value>,
+    done: bool,
+    _permit: SseClientPermit,
+}
+
+fn sse_filter(query: &HashMap<String, String>) -> EventFilter {
+    EventFilter {
+        stream: query.get("stream").cloned(),
+        room: query.get("room").cloned(),
+        topic: query.get("topic").cloned(),
+        event_type: query.get("type").cloned(),
+        to_agent: query.get("to_agent").cloned(),
+        from_agent: query.get("from_agent").cloned(),
+        correlation_id: query.get("correlation_id").cloned(),
+        status: query.get("status").cloned(),
+        order: Some("asc".into()),
+        ..Default::default()
+    }
+}
+
+async fn logstream_stream(
+    State(state): State<Arc<ServeState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if request_rejected(&state, &headers) {
         return forbidden();
     }
     if !authorized(&headers, &state.token) {
         return unauthorized();
+    }
+    let ls = state.full_mcp.logstream();
+    let filter = sse_filter(&query);
+    let explicit_cursor = query.get("since_event_id").cloned().or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    });
+    let mut cursor = match explicit_cursor {
+        Some(cursor) => Some(cursor),
+        None => match ls.latest_event_id() {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error": err.to_string()})),
+                )
+                    .into_response()
+            }
+        },
+    };
+    let validation_filter = EventFilter {
+        since_event_id: cursor.clone(),
+        ..filter.clone()
+    };
+    if let Err(err) = ls.list_events(&validation_filter, 1) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": err.to_string()})),
+        )
+            .into_response();
     }
     let Some(permit) = try_acquire_sse_client(&state) else {
         return (
@@ -539,39 +732,62 @@ async fn logstream_stream(State(state): State<Arc<ServeState>>, headers: HeaderM
         )
             .into_response();
     };
-    let initial = futures::stream::once(async {
-        Ok::<Event, Infallible>(
-            Event::default().event("logstream").data(
-                json!({
-                    "type": "heartbeat",
-                    "message": "mempalace-rs SSE heartbeat stream; mesh replication events land in a later parity slot",
-                    "documented_minimal": true
-                })
-                .to_string(),
-            ),
-        )
-    });
-    let heartbeats = futures::stream::unfold((), |_| async {
-        tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_SECONDS)).await;
-        Some((
-            Ok::<Event, Infallible>(
-                Event::default()
+    let stream_state = LogstreamSseState {
+        ls,
+        filter,
+        cursor: cursor.take(),
+        pending: std::collections::VecDeque::new(),
+        done: false,
+        _permit: permit,
+    };
+    let stream = futures::stream::unfold(stream_state, |mut stream_state| async move {
+        loop {
+            if stream_state.done {
+                return None;
+            }
+            if let Some(event) = stream_state.pending.pop_front() {
+                let event_id = event
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .replace(['\r', '\n'], " ");
+                stream_state.cursor = Some(event_id.clone());
+                let frame = Event::default()
+                    .id(event_id)
                     .event("logstream")
-                    .data(json!({"type":"heartbeat"}).to_string()),
-            ),
-            (),
-        ))
-    });
-    let stream = initial.chain(heartbeats).map(move |event| {
-        // Keep the client-slot permit alive for exactly as long as this stream.
-        let _permit = &permit;
-        event
+                    .data(event.to_string());
+                return Some((Ok::<Event, Infallible>(frame), stream_state));
+            }
+            let filter = EventFilter {
+                since_event_id: stream_state.cursor.clone(),
+                ..stream_state.filter.clone()
+            };
+            match stream_state
+                .ls
+                .wait_events(SSE_HEARTBEAT_SECONDS * 1000, &filter, 500)
+                .await
+            {
+                Ok(result) => {
+                    if let Some(events) = result.get("events").and_then(Value::as_array) {
+                        stream_state.pending.extend(events.iter().cloned());
+                    }
+                    // A timeout just loops; axum's SSE keep-alive owns `: ping`.
+                }
+                Err(err) => {
+                    stream_state.done = true;
+                    let frame = Event::default()
+                        .event("logstream-error")
+                        .data(json!({"error": err.to_string()}).to_string());
+                    return Some((Ok::<Event, Infallible>(frame), stream_state));
+                }
+            }
+        }
     });
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(SSE_HEARTBEAT_SECONDS))
-                .text("heartbeat"),
+                .text("ping"),
         )
         .into_response()
 }
@@ -611,6 +827,10 @@ fn build_router(state: Arc<ServeState>) -> Router {
                 .delete(mcp_method_not_allowed),
         )
         .route("/logstream/stream", get(logstream_stream))
+        .route("/sync/version_vector", get(sync_version_vector))
+        .route("/sync/ops", get(sync_ops))
+        .route("/sync/artifact", get(sync_artifact))
+        .route("/sync/peers", get(sync_peers))
         .layer(DefaultBodyLimit::max(HTTP_MAX_REQUEST_BYTES))
         .with_state(state)
 }
@@ -716,8 +936,44 @@ pub async fn start_serve_with_mcp(
         enforce_host_pin: is_loopback_host(&config.host),
         allowed_hosts: allowed_host_values(&config.host, addr.port()),
     });
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let shutdown_notify = Arc::new(Notify::new());
+
+    // RFC 004 pull loop: the HTTP transport is the hub that converges
+    // peers.json replicas. CLI/stdin processes read the estate through the
+    // shared in-process handle; cross-process estate publishing remains a
+    // documented later parity piece.
+    if !crate::mesh_sync::load_peers(&config.mempalace.palace_dir())
+        .unwrap_or_default()
+        .is_empty()
+    {
+        let sync_ls = state.full_mcp.logstream();
+        let sync_estate = state.full_mcp.mesh_estate();
+        let sync_palace = config.mempalace.palace_dir();
+        let sync_shutdown = Arc::clone(&shutdown_notify);
+        tokio::spawn(async move {
+            let interval = std::env::var("MEMPALACE_SYNC_INTERVAL")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|seconds| *seconds > 0.0)
+                .unwrap_or(15.0);
+            loop {
+                match crate::mesh_sync::sync_all(&sync_ls, &sync_palace).await {
+                    Ok(results) => {
+                        for stats in &results {
+                            sync_estate.record_peer_sync(stats);
+                        }
+                    }
+                    Err(err) => tracing::warn!("mesh sync round failed: {}", err),
+                }
+                tokio::select! {
+                    _ = sync_shutdown.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs_f64(interval)) => {}
+                }
+            }
+        });
+    }
+
     let scheme = if tls_acceptor.is_some() {
         "https"
     } else {

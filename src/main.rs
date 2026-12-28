@@ -22,7 +22,7 @@ use mempalace_rs::storage::Storage;
 use mempalace_rs::sync::{self, OrphanSyncOptions, SyncMode, SyncOptions};
 use mempalace_rs::vector_storage::VectorStorage;
 use rusqlite::{Connection, OpenFlags};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -403,11 +403,268 @@ enum Commands {
         #[command(subcommand)]
         hook_command: HookCommands,
     },
+    #[command(about = "Agent coordination events — delegate work, wait for replies (RFC 003)")]
+    Logstream {
+        #[command(subcommand)]
+        logstream_command: LogstreamCommands,
+    },
+    #[command(about = "Create or run complete agent tasks over the logstream")]
+    Task {
+        #[command(subcommand)]
+        task_command: TaskCommands,
+    },
+    #[command(about = "Exact artifact exchange for agent handoffs (RFC 003)")]
+    Artifact {
+        #[command(subcommand)]
+        artifact_command: ArtifactCommands,
+    },
 
     #[command(about = "Run evaluations and benchmarks")]
     Benchmark {
         #[command(subcommand)]
         bench_type: BenchCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogstreamCommands {
+    #[command(about = "Append a coordination event")]
+    Append {
+        #[arg(long = "type", help = "Event type, e.g. task.request")]
+        event_type: String,
+        #[arg(long)]
+        stream: String,
+        #[arg(long)]
+        room: String,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long)]
+        from_agent: String,
+        #[arg(long)]
+        to_agent: Option<String>,
+        #[arg(long)]
+        correlation_id: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        base_commit: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, help = "Read body from file ('-' for stdin)")]
+        body_file: Option<String>,
+        #[arg(long, help = "Extra fields as a JSON object")]
+        metadata: Option<String>,
+        #[arg(
+            long = "artifact-id",
+            help = "Reference an already-stored artifact (repeatable)"
+        )]
+        artifact_id: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "List events")]
+    List {
+        #[arg(long)]
+        stream: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long = "type")]
+        event_type: Option<String>,
+        #[arg(long)]
+        to_agent: Option<String>,
+        #[arg(long)]
+        from_agent: Option<String>,
+        #[arg(long)]
+        correlation_id: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        since_event_id: Option<String>,
+        #[arg(long)]
+        since_created_at: Option<String>,
+        #[arg(long)]
+        before_event_id: Option<String>,
+        #[arg(long, value_parser = ["asc", "desc"], default_value = "asc")]
+        order: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Block until a matching event exists (exit 2 on timeout)")]
+    Wait {
+        #[arg(long)]
+        stream: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long = "type")]
+        event_type: Option<String>,
+        #[arg(long)]
+        to_agent: Option<String>,
+        #[arg(long)]
+        from_agent: Option<String>,
+        #[arg(long)]
+        correlation_id: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        since_event_id: Option<String>,
+        #[arg(long)]
+        since_created_at: Option<String>,
+        #[arg(long, default_value_t = 60000)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Background watcher: block until interesting events arrive, then wake")]
+    Watch {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        stream: Vec<String>,
+        #[arg(long)]
+        room: Vec<String>,
+        #[arg(long)]
+        topic: Vec<String>,
+        #[arg(long = "type")]
+        event_type: Vec<String>,
+        #[arg(long)]
+        status: Vec<String>,
+        #[arg(long)]
+        to_agent: Vec<String>,
+        #[arg(long)]
+        from_agent: Vec<String>,
+        #[arg(long)]
+        exclude_from_agent: Vec<String>,
+        #[arg(long)]
+        correlation_id: Vec<String>,
+        #[arg(long)]
+        since_event_id: Option<String>,
+        #[arg(long)]
+        state_file: Option<String>,
+        #[arg(long)]
+        from_start: bool,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long, default_value_t = 0)]
+        idle_exit_ms: u64,
+        #[arg(long, default_value_t = 300000)]
+        poll_timeout_ms: u64,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Acknowledge an event (appends event.ack, never mutates)")]
+    Ack {
+        event_id: String,
+        #[arg(long)]
+        from_agent: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Pull missing events/artifacts from peer replicas (RFC 004)")]
+    Sync {
+        #[arg(long, help = "Peer base URL (default: all peers in peers.json)")]
+        peer: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommands {
+    #[command(about = "Create a canonical task.request and print a pasteable handoff")]
+    Create {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        from_agent: String,
+        #[arg(long)]
+        to_agent: String,
+        #[arg(
+            long,
+            conflicts_with = "goal_file",
+            required_unless_present = "goal_file"
+        )]
+        goal: Option<String>,
+        #[arg(long, help = "Read the task goal from a file ('-' for stdin)")]
+        goal_file: Option<String>,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        base_commit: String,
+        #[arg(
+            long,
+            conflicts_with = "done_file",
+            required_unless_present = "done_file"
+        )]
+        done: Option<String>,
+        #[arg(long, help = "Read the definition of done from a file ('-' for stdin)")]
+        done_file: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Run an existing task through a supported headless coding agent")]
+    Launch {
+        correlation_id: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "correlation_id",
+            help = "Exact task.request event JSON fetched through remote MCP"
+        )]
+        task_file: Option<String>,
+        #[arg(long, value_parser = ["codex", "claude"])]
+        runner: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArtifactCommands {
+    #[command(about = "Store exact artifact content")]
+    Put {
+        #[arg(long, help = "patch|file|log|json|note")]
+        kind: String,
+        #[arg(long)]
+        created_by: String,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long, help = "Read content from file ('-' for stdin; default stdin)")]
+        file: Option<String>,
+        #[arg(long, help = "Extra fields as a JSON object")]
+        metadata: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Fetch exact artifact content (stdout pipes into git apply)")]
+    Get {
+        artifact_id: String,
+        #[arg(long, help = "Write content to this file instead")]
+        out: Option<String>,
+        #[arg(long, help = "Metadata as JSON (content omitted with --out)")]
+        json: bool,
     },
 }
 
@@ -1478,6 +1735,1039 @@ async fn handle_daemon_command(
     Ok(())
 }
 
+fn open_logstream(config: &MempalaceConfig) -> Result<mempalace_rs::events::Logstream> {
+    mempalace_rs::events::Logstream::for_palace_dir(&config.palace_dir())
+}
+
+fn read_stdin_exact() -> Result<String> {
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut bytes)?;
+    Ok(String::from_utf8(bytes)?)
+}
+
+fn write_stdout_exact(content: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(content.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn read_text_arg(
+    inline: Option<&str>,
+    file_arg: Option<&str>,
+    default: Option<String>,
+) -> Result<Option<String>> {
+    if inline.is_some() && file_arg.is_some() {
+        return Err(anyhow!("pass inline text or a file, not both"));
+    }
+    if let Some(file) = file_arg {
+        if file == "-" {
+            return Ok(Some(read_stdin_exact()?));
+        }
+        let bytes = std::fs::read(Path::new(file))?;
+        return Ok(Some(String::from_utf8(bytes)?));
+    }
+    if let Some(inline) = inline {
+        return Ok(Some(inline.to_string()));
+    }
+    Ok(default)
+}
+
+fn parse_metadata_arg(raw: Option<&str>) -> Result<Option<serde_json::Value>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| anyhow!("--metadata is not valid JSON: {err}"))?;
+    if !value.is_object() {
+        return Err(anyhow!("--metadata must be a JSON object"));
+    }
+    Ok(Some(value))
+}
+
+fn print_event_line(event: &serde_json::Value) {
+    let target = event
+        .get("to_agent")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("*");
+    let corr = event
+        .get("correlation_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(" corr={value}"))
+        .unwrap_or_default();
+    let topic = event
+        .get("topic")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(" topic={value}"))
+        .unwrap_or_default();
+    let status = event
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(" [{value}]"))
+        .unwrap_or_default();
+    let artifact_count = event
+        .get("artifact_ids")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let arts = if artifact_count > 0 {
+        format!(" artifacts={artifact_count}")
+    } else {
+        String::new()
+    };
+    let mut body = event
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .replace('\n', " ");
+    if body.chars().count() > 80 {
+        body = format!("{}...", body.chars().take(77).collect::<String>());
+    }
+    let body = if body.is_empty() {
+        String::new()
+    } else {
+        format!(" :: {body}")
+    };
+    println!(
+        "  {}  {}  {}  {}/{}  {}->{}{}{}{}{}{}",
+        event
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        event
+            .get("created_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        event
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        event
+            .get("stream")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        event
+            .get("room")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        event
+            .get("from_agent")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        target,
+        status,
+        topic,
+        corr,
+        arts,
+        body
+    );
+}
+
+fn print_events_result(result: &serde_json::Value, as_json: bool) {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+        );
+        return;
+    }
+    let events = result
+        .get("events")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if result
+        .get("timed_out")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        println!("Timed out; no matching events.");
+    } else if events.is_empty() {
+        println!("No matching events.");
+    } else {
+        println!("{} event(s):", events.len());
+        for event in &events {
+            print_event_line(event);
+        }
+    }
+}
+
+fn sanitize_watch_agent_file(agent: &str) -> String {
+    let mut out = String::new();
+    for ch in agent.chars() {
+        if ch == '_' {
+            out.push_str("__");
+        } else if ch == ':' {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn read_watch_cursor(path: &Path) -> (Option<String>, &'static str) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, "absent"),
+        Err(_) => return (None, "corrupt"),
+    };
+    let payload: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(payload) => payload,
+        Err(_) => return (None, "corrupt"),
+    };
+    if !payload.is_object() {
+        return (None, "corrupt");
+    }
+    match payload.get("cursor") {
+        Some(serde_json::Value::String(cursor)) if !cursor.is_empty() => {
+            (Some(cursor.clone()), "ok")
+        }
+        Some(_) => (None, "empty"),
+        None => (None, "corrupt"),
+    }
+}
+
+fn write_watch_cursor(
+    path: &Path,
+    cursor: Option<&str>,
+    agent: Option<&str>,
+    required: bool,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "cursor": cursor,
+        "updated_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "agent": agent,
+    });
+    let result = (|| -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(&payload)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if required {
+        result
+    } else {
+        Ok(())
+    }
+}
+
+fn watch_event_matches(
+    event: &serde_json::Value,
+    streams: &[String],
+    rooms: &[String],
+    topics: &[String],
+    types: &[String],
+    statuses: &[String],
+    to_agents: &[String],
+    from_agents: &[String],
+    exclude_from_agents: &[String],
+    correlation_ids: &[String],
+) -> bool {
+    let field = |key: &str| {
+        event
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let matches_any = |values: &[String], actual: &str| {
+        values.is_empty() || values.iter().any(|value| value == actual)
+    };
+    let from = field("from_agent");
+    if exclude_from_agents.iter().any(|value| value == from) {
+        return false;
+    }
+    if !matches_any(streams, field("stream"))
+        || !matches_any(rooms, field("room"))
+        || !matches_any(topics, field("topic"))
+        || !matches_any(types, field("type"))
+        || !matches_any(statuses, field("status"))
+        || !matches_any(from_agents, from)
+        || !matches_any(correlation_ids, field("correlation_id"))
+    {
+        return false;
+    }
+    if to_agents.is_empty() {
+        return true;
+    }
+    let target = field("to_agent");
+    to_agents
+        .iter()
+        .any(|agent| target == agent || target == "*")
+}
+
+async fn handle_logstream_command(
+    command: LogstreamCommands,
+    config: &MempalaceConfig,
+) -> Result<()> {
+    use mempalace_rs::events::{EventAppend, EventFilter};
+
+    let ls = open_logstream(config)?;
+    match command {
+        LogstreamCommands::Append {
+            event_type,
+            stream,
+            room,
+            topic,
+            from_agent,
+            to_agent,
+            correlation_id,
+            branch,
+            base_commit,
+            status,
+            body,
+            body_file,
+            metadata,
+            artifact_id,
+            json,
+        } => {
+            let body = read_text_arg(body.as_deref(), body_file.as_deref(), Some(String::new()))?
+                .unwrap_or_default();
+            let event = ls.append_event(EventAppend {
+                event_type,
+                stream,
+                room,
+                topic,
+                from_agent,
+                to_agent,
+                correlation_id,
+                branch,
+                base_commit,
+                status,
+                body,
+                metadata: parse_metadata_arg(metadata.as_deref())?,
+                artifact_ids: artifact_id,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&event)?);
+            } else {
+                println!("Appended:");
+                print_event_line(&event);
+            }
+        }
+        LogstreamCommands::List {
+            stream,
+            room,
+            topic,
+            event_type,
+            to_agent,
+            from_agent,
+            correlation_id,
+            status,
+            since_event_id,
+            since_created_at,
+            before_event_id,
+            order,
+            limit,
+            json,
+        } => {
+            let filter = EventFilter {
+                stream,
+                room,
+                topic,
+                event_type,
+                to_agent,
+                from_agent,
+                correlation_id,
+                status,
+                since_event_id,
+                before_event_id,
+                since_created_at,
+                order: Some(order),
+            };
+            let events = ls.list_events(&filter, limit)?;
+            let count = events.len();
+            let result = serde_json::json!({"events": events, "count": count});
+            print_events_result(&result, json);
+        }
+        LogstreamCommands::Wait {
+            stream,
+            room,
+            topic,
+            event_type,
+            to_agent,
+            from_agent,
+            correlation_id,
+            status,
+            since_event_id,
+            since_created_at,
+            timeout_ms,
+            limit,
+            json,
+        } => {
+            let filter = EventFilter {
+                stream,
+                room,
+                topic,
+                event_type,
+                to_agent,
+                from_agent,
+                correlation_id,
+                status,
+                since_event_id,
+                since_created_at,
+                ..Default::default()
+            };
+            let mut result = ls.wait_events(timeout_ms, &filter, limit).await?;
+            let count = result
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            result["count"] = serde_json::json!(count);
+            let timed_out = result
+                .get("timed_out")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            print_events_result(&result, json);
+            if timed_out {
+                std::process::exit(2);
+            }
+        }
+        LogstreamCommands::Ack {
+            event_id,
+            from_agent,
+            status,
+            topic,
+            body,
+            json,
+        } => {
+            let event = ls.ack_event(
+                &event_id,
+                &from_agent,
+                status.as_deref(),
+                &body.unwrap_or_default(),
+                topic.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&event)?);
+            } else {
+                println!("Acknowledged:");
+                print_event_line(&event);
+            }
+        }
+        LogstreamCommands::Sync { peer, token, json } => {
+            let results = if let Some(peer) = peer {
+                vec![
+                    mempalace_rs::mesh_sync::sync_with_peer(
+                        &ls,
+                        &peer,
+                        token.as_deref().unwrap_or(""),
+                    )
+                    .await?,
+                ]
+            } else {
+                if mempalace_rs::mesh_sync::load_peers(&config.palace_dir())?.is_empty() {
+                    return Err(anyhow!(
+                        "no peers configured ({}/peers.json) and no --peer given",
+                        config.palace_dir().display()
+                    ));
+                }
+                mempalace_rs::mesh_sync::sync_all(&ls, &config.palace_dir()).await?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for stats in &results {
+                    if let Some(error) = stats.get("error").and_then(serde_json::Value::as_str) {
+                        println!(
+                            "  {}: ERROR {}",
+                            stats
+                                .get("peer_name")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| stats
+                                    .get("peer_url")
+                                    .and_then(serde_json::Value::as_str))
+                                .unwrap_or("?"),
+                            error
+                        );
+                    } else {
+                        println!(
+                            "  {} ({}): +{} events, +{} artifacts",
+                            stats
+                                .get("peer_name")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| stats
+                                    .get("peer_url")
+                                    .and_then(serde_json::Value::as_str))
+                                .unwrap_or("?"),
+                            stats
+                                .get("peer_replica")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("?"),
+                            stats
+                                .get("pulled_events")
+                                .and_then(serde_json::Value::as_i64)
+                                .unwrap_or(0),
+                            stats
+                                .get("pulled_artifacts")
+                                .and_then(serde_json::Value::as_i64)
+                                .unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            if results.iter().any(|stats| stats.get("error").is_some()) {
+                std::process::exit(1);
+            }
+        }
+        LogstreamCommands::Watch {
+            agent,
+            stream,
+            room,
+            topic,
+            event_type,
+            status,
+            to_agent,
+            from_agent,
+            exclude_from_agent,
+            correlation_id,
+            since_event_id,
+            state_file,
+            from_start,
+            follow,
+            idle_exit_ms,
+            poll_timeout_ms,
+            limit,
+            json,
+        } => {
+            if poll_timeout_ms == 0 {
+                return Err(anyhow!(
+                    "--poll-timeout-ms must be a positive number of milliseconds"
+                ));
+            }
+            if limit == 0 {
+                return Err(anyhow!("--limit must be a positive integer"));
+            }
+            let mut to_agents = to_agent;
+            let mut excludes = exclude_from_agent;
+            if let Some(agent_name) = &agent {
+                if !to_agents.contains(agent_name) {
+                    to_agents.push(agent_name.clone());
+                }
+                if !excludes.contains(agent_name) {
+                    excludes.push(agent_name.clone());
+                }
+            }
+            let state_path = match state_file.as_deref() {
+                Some("") => None,
+                Some(path) => Some(PathBuf::from(path)),
+                None => agent.as_ref().map(|agent_name| {
+                    config
+                        .config_dir
+                        .join("watch")
+                        .join(format!("{}.json", sanitize_watch_agent_file(agent_name)))
+                }),
+            };
+            let (stored_cursor, state_condition) = state_path
+                .as_deref()
+                .map(read_watch_cursor)
+                .unwrap_or((None, "absent"));
+            let recovery_failed = state_condition == "corrupt";
+            let mut cursor = since_event_id.clone().or(stored_cursor);
+            let mut skipped_from = None;
+            if cursor.is_none() && !from_start && state_condition == "absent" {
+                cursor = ls.latest_event_id()?;
+                skipped_from = cursor.clone();
+            }
+            if let Some(cursor_value) = cursor.clone() {
+                let validation = EventFilter {
+                    since_event_id: Some(cursor_value.clone()),
+                    ..Default::default()
+                };
+                if let Err(err) = ls.list_events(&validation, 1) {
+                    if since_event_id.is_some() {
+                        return Err(anyhow!("{err}. Nothing was written to the state file."));
+                    }
+                    eprintln!(
+                        "Stored cursor {cursor_value} no longer exists in this log; replaying from the start rather than refusing to run."
+                    );
+                    cursor = None;
+                }
+            }
+            if let Some(path) = &state_path {
+                if state_condition == "absent" {
+                    write_watch_cursor(path, cursor.as_deref(), agent.as_deref(), true).map_err(|err| {
+                        anyhow!(
+                            "could not write the initial checkpoint to {}: {err}. Refusing to start: without it a restart would skip every event that arrives before then.",
+                            path.display()
+                        )
+                    })?;
+                }
+            }
+            if !json {
+                eprintln!(
+                    "Watching {} from {}; Ctrl-C to stop.",
+                    agent.clone().unwrap_or_else(|| "everything".into()),
+                    cursor.clone().unwrap_or_else(|| "now".into())
+                );
+            }
+            if let Some(skipped) = skipped_from {
+                eprintln!(
+                    "Starting at the tip ({skipped}); earlier events are not replayed. Use --from-start to replay them, or sweep with `mempalace logstream list`."
+                );
+            }
+            if recovery_failed {
+                eprintln!(
+                    "State file {} is unreadable; replaying from the start rather than skipping to the tip, so nothing since the last good checkpoint is lost.",
+                    state_path.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
+                );
+            }
+            let mut last_activity = std::time::Instant::now();
+            let mut matched_any = false;
+            loop {
+                let remaining_timeout = if idle_exit_ms > 0 {
+                    let elapsed = last_activity.elapsed().as_millis() as u64;
+                    if elapsed >= idle_exit_ms {
+                        0
+                    } else {
+                        poll_timeout_ms.min(idle_exit_ms - elapsed)
+                    }
+                } else {
+                    poll_timeout_ms
+                };
+                let filter = EventFilter {
+                    since_event_id: cursor.clone(),
+                    order: Some("asc".into()),
+                    ..Default::default()
+                };
+                let result = ls.wait_events(remaining_timeout, &filter, limit).await?;
+                let events = result
+                    .get("events")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(latest) = events
+                    .last()
+                    .and_then(|event| event.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    cursor = Some(latest.to_string());
+                }
+                let matched = events
+                    .iter()
+                    .filter(|event| {
+                        watch_event_matches(
+                            event,
+                            &stream,
+                            &room,
+                            &topic,
+                            &event_type,
+                            &status,
+                            &to_agents,
+                            &from_agent,
+                            &excludes,
+                            &correlation_id,
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !matched.is_empty() {
+                    matched_any = true;
+                    last_activity = std::time::Instant::now();
+                    let matched_count = matched.len();
+                    let payload = serde_json::json!({
+                        "events": matched.clone(),
+                        "count": matched_count,
+                        "cursor": cursor.clone(),
+                        "timed_out": false,
+                    });
+                    if json {
+                        if follow {
+                            println!("{}", serde_json::to_string(&payload)?);
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&payload)?);
+                        }
+                    } else {
+                        println!("{} event(s):", matched.len());
+                        for event in &matched {
+                            print_event_line(event);
+                        }
+                    }
+                    if let Some(path) = &state_path {
+                        write_watch_cursor(path, cursor.as_deref(), agent.as_deref(), false)?;
+                    }
+                    if !follow {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if let Some(path) = &state_path {
+                    write_watch_cursor(path, cursor.as_deref(), agent.as_deref(), false)?;
+                }
+                if idle_exit_ms > 0 && last_activity.elapsed().as_millis() as u64 >= idle_exit_ms {
+                    let payload = serde_json::json!({"events": [], "count": 0, "cursor": cursor.clone(), "timed_out": true});
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                    } else {
+                        println!("Idle timeout; no matching events.");
+                    }
+                    std::process::exit(if matched_any { 0 } else { 2 });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_task_request(task: &serde_json::Value, source: &str) -> Result<()> {
+    if !task.is_object()
+        || task.get("type").and_then(serde_json::Value::as_str) != Some("task.request")
+    {
+        return Err(anyhow!(
+            "{source} must contain one task.request event object"
+        ));
+    }
+    for field in ["correlation_id", "to_agent", "branch", "base_commit"] {
+        if task.get(field).is_none() {
+            return Err(anyhow!("{source} is missing required field(s): {field}"));
+        }
+    }
+    for field in ["correlation_id", "branch"] {
+        if task
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return Err(anyhow!("task {field} must not be empty"));
+        }
+    }
+    let base = task
+        .get("base_commit")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if !(7..=64).contains(&base.len()) || !base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(anyhow!("task base commit must be a hexadecimal Git object id (at least 7 characters), not a branch or tag"));
+    }
+    Ok(())
+}
+
+fn validate_task_workspace(workspace: &Path, task: &serde_json::Value) -> Result<()> {
+    let git = |arguments: &[&str]| -> Result<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(arguments)
+            .output()?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(anyhow!(
+                "workspace Git validation failed: {}",
+                if detail.is_empty() {
+                    "git command failed".into()
+                } else {
+                    detail
+                }
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let branch = git(&["branch", "--show-current"])?;
+    let expected_branch = task
+        .get("branch")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if branch != expected_branch {
+        return Err(anyhow!(
+            "workspace branch is {branch:?}; task requires {expected_branch:?}"
+        ));
+    }
+    let base = task
+        .get("base_commit")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let expected_commit = git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])
+        .map_err(|_| anyhow!("task base commit {base:?} does not resolve in the workspace"))?;
+    let head = git(&["rev-parse", "HEAD"])?;
+    if head != expected_commit {
+        return Err(anyhow!(
+            "workspace base commit is {head}; task requires {expected_commit}"
+        ));
+    }
+    if !git(&["status", "--porcelain"])?.is_empty() {
+        return Err(anyhow!(
+            "workspace has uncommitted changes; controlled launch requires a clean checkout"
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_task_command(command: TaskCommands, config: &MempalaceConfig) -> Result<()> {
+    match command {
+        TaskCommands::Create {
+            project,
+            from_agent,
+            to_agent,
+            goal,
+            goal_file,
+            branch,
+            base_commit,
+            done,
+            done_file,
+            json,
+        } => {
+            let goal =
+                read_text_arg(goal.as_deref(), goal_file.as_deref(), None)?.unwrap_or_default();
+            let done =
+                read_text_arg(done.as_deref(), done_file.as_deref(), None)?.unwrap_or_default();
+            let ls = open_logstream(config)?;
+            let result = ls.create_task(
+                &project,
+                &from_agent,
+                &to_agent,
+                &goal,
+                &branch,
+                &base_commit,
+                &done,
+            )?;
+            let event = result.get("task").cloned().unwrap_or_default();
+            let handoff = result
+                .get("handoff")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"task": event, "handoff": handoff})
+                    )?
+                );
+            } else {
+                println!(
+                    "Task created: {}",
+                    event
+                        .get("correlation_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                );
+                println!(
+                    "Event: {}",
+                    event
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                );
+                println!("To: {to_agent}");
+                println!("\nReady to paste:");
+                println!("{handoff}");
+            }
+        }
+        TaskCommands::Launch {
+            correlation_id,
+            task_file,
+            runner,
+            workspace,
+            agent,
+            json: _,
+        } => {
+            let task = if let Some(task_file) = task_file {
+                serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&task_file)?)?
+            } else {
+                let correlation_id = correlation_id
+                    .ok_or_else(|| anyhow!("task correlation id or --task-file is required"))?;
+                let ls = open_logstream(config)?;
+                let events = ls.list_events(
+                    &mempalace_rs::events::EventFilter {
+                        event_type: Some("task.request".into()),
+                        correlation_id: Some(correlation_id.clone()),
+                        ..Default::default()
+                    },
+                    2,
+                )?;
+                if events.is_empty() {
+                    return Err(anyhow!("task {correlation_id:?} not found"));
+                }
+                if events.len() > 1 {
+                    return Err(anyhow!(
+                        "task {correlation_id:?} has multiple requests; refusing to guess"
+                    ));
+                }
+                events[0].clone()
+            };
+            validate_task_request(&task, "task request")?;
+            let correlation_id = task
+                .get("correlation_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let addressed_agent = task
+                .get("to_agent")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if let Some(agent_name) = &agent {
+                if !addressed_agent.is_empty()
+                    && addressed_agent != "*"
+                    && addressed_agent != agent_name
+                {
+                    return Err(anyhow!(
+                        "task is addressed to {addressed_agent:?}, not {agent_name:?}"
+                    ));
+                }
+            }
+            let agent_name = agent.clone().unwrap_or_else(|| addressed_agent.to_string());
+            if agent_name.is_empty() || agent_name == "*" {
+                return Err(anyhow!(
+                    "broadcast tasks require --agent for a concrete worker identity"
+                ));
+            }
+            let expected_suffix = if runner == "codex" {
+                "-codex"
+            } else {
+                "-claude"
+            };
+            for suffix in ["-codex", "-claude"] {
+                if agent_name.ends_with(suffix) && suffix != expected_suffix {
+                    return Err(anyhow!(
+                        "runner {runner} does not match addressed identity {agent_name:?}"
+                    ));
+                }
+            }
+            let workspace_path = PathBuf::from(&workspace)
+                .canonicalize()
+                .map_err(|_| anyhow!("workspace is not a directory: {workspace}"))?;
+            if !workspace_path.is_dir() {
+                return Err(anyhow!("workspace is not a directory: {workspace}"));
+            }
+            validate_task_workspace(&workspace_path, &task)?;
+            let prompt = mempalace_rs::events::task_handoff(&correlation_id, &agent_name);
+            println!("Launching {correlation_id} with {runner} as {agent_name}");
+            let status = if runner == "codex" {
+                std::process::Command::new("codex")
+                    .arg("exec")
+                    .arg("--cd")
+                    .arg(&workspace_path)
+                    .arg(prompt)
+                    .status()?
+            } else {
+                std::process::Command::new("claude")
+                    .arg("--print")
+                    .arg(prompt)
+                    .current_dir(&workspace_path)
+                    .status()?
+            };
+            if let Some(code) = status.code() {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_artifact_command(command: ArtifactCommands, config: &MempalaceConfig) -> Result<()> {
+    let ls = open_logstream(config)?;
+    match command {
+        ArtifactCommands::Put {
+            kind,
+            created_by,
+            content,
+            file,
+            metadata,
+            json,
+        } => {
+            let content = match read_text_arg(content.as_deref(), file.as_deref(), None)? {
+                Some(content) => content,
+                None => read_stdin_exact()?,
+            };
+            let artifact = ls.put_artifact(
+                &kind,
+                &content,
+                &created_by,
+                parse_metadata_arg(metadata.as_deref())?.as_ref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&artifact)?);
+            } else {
+                println!(
+                    "Stored {}  kind={}",
+                    artifact
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default(),
+                    artifact
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                );
+                println!(
+                    "  sha256={}",
+                    artifact
+                        .get("sha256")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                );
+                println!(
+                    "  size={} bytes",
+                    artifact
+                        .get("size_bytes")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or_default()
+                );
+            }
+            if let Some(warnings) = artifact
+                .get("warnings")
+                .and_then(serde_json::Value::as_array)
+            {
+                for warning in warnings {
+                    eprintln!("Warning: {}", warning.as_str().unwrap_or_default());
+                }
+            }
+        }
+        ArtifactCommands::Get {
+            artifact_id,
+            out,
+            json,
+        } => {
+            let mut artifact = ls
+                .get_artifact(&artifact_id)?
+                .ok_or_else(|| anyhow!("artifact {artifact_id:?} not found"))?;
+            let content = artifact
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(out) = &out {
+                std::fs::write(out, content.as_bytes())?;
+                artifact["content_written_to"] = serde_json::json!(out);
+                if let Some(object) = artifact.as_object_mut() {
+                    object.remove("content");
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&artifact)?);
+            } else if let Some(out) = out {
+                println!(
+                    "Wrote {} bytes to {}",
+                    artifact
+                        .get("size_bytes")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or_default(),
+                    out
+                );
+                println!(
+                    "  sha256={}",
+                    artifact
+                        .get("sha256")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                );
+            } else {
+                write_stdout_exact(&content)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_app(cli: Cli) -> Result<()> {
     if std::env::var("MEMPALACE_TEST_MODE").is_ok() {
         return Ok(());
@@ -2106,6 +3396,15 @@ async fn run_app(cli: Cli) -> Result<()> {
                 println!("\n  [DRY RUN] No changes were made to the database.");
             }
             println!();
+        }
+        Commands::Logstream { logstream_command } => {
+            handle_logstream_command(logstream_command, &config).await?;
+        }
+        Commands::Task { task_command } => {
+            handle_task_command(task_command, &config).await?;
+        }
+        Commands::Artifact { artifact_command } => {
+            handle_artifact_command(artifact_command, &config)?;
         }
         Commands::Daemon { daemon_command } => {
             handle_daemon_command(daemon_command, &config).await?;
