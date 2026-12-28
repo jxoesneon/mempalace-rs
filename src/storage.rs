@@ -628,13 +628,26 @@ impl Storage {
             Err(_) => (0, std::collections::HashSet::new()),
         };
 
-        tracing::info!("🏠 Palace Status");
-        tracing::info!("Total Drawers: {}", count);
-        tracing::info!(
-            "Wings Filed:   {:?}",
-            wings.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        let count_text = count.to_string();
+        let wing_count = wings.len().to_string();
+        let wing_names = wings.iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let room_names = rooms.into_iter().collect::<Vec<_>>();
+        let palace_path = config.palace_dir().to_string_lossy().into_owned();
+
+        println!(
+            "{}",
+            crate::i18n::tf("cli.status_palace", &[("path", &palace_path)])
         );
-        tracing::info!("Rooms Found:   {:?}", rooms.into_iter().collect::<Vec<_>>());
+        println!(
+            "{}",
+            crate::i18n::tf("cli.status_drawers", &[("count", &count_text)])
+        );
+        println!(
+            "{}",
+            crate::i18n::tf("cli.status_wings", &[("count", &wing_count)])
+        );
+        println!("{}: {:?}", crate::i18n::t("terms.wing"), wing_names);
+        println!("{}: {:?}", crate::i18n::t("terms.hall"), room_names);
 
         Ok(())
     }

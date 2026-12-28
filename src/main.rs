@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use mempalace_rs::backups;
 use mempalace_rs::benchmarks::babilong::Babilong;
 use mempalace_rs::benchmarks::beam::BeamBenchmark;
@@ -205,6 +205,40 @@ enum Commands {
         #[command(subcommand)]
         action: Option<InstructionsCommands>,
     },
+    #[command(about = "Output the canonical shared-brain agent rules block for a system prompt")]
+    Rules {
+        #[arg(
+            long,
+            help = "Stable machine label (lowercase), e.g. windows, mac, blade"
+        )]
+        host: String,
+        #[arg(
+            long,
+            help = "Runtime family (lowercase), e.g. claude, codex, grok, antigravity"
+        )]
+        harness: String,
+        #[arg(long, help = "Example workspace/repo name (lowercase)")]
+        project: String,
+        #[arg(
+            long,
+            default_value = "full",
+            value_parser = ["full", "light"],
+            help = "Tool names in the block: full or light"
+        )]
+        mcp: String,
+        #[arg(
+            long,
+            default_value = "inline",
+            value_parser = ["inline", "skill"],
+            help = "Where the logstream rules live: inline or skill"
+        )]
+        coordination: String,
+    },
+    #[command(about = "Opt-in release checks and upgrade planning")]
+    Update {
+        #[command(subcommand)]
+        update_command: UpdateCommands,
+    },
     #[command(about = "Compress drawers using AAAK Dialect (~30x reduction)")]
     Compress {
         #[arg(short, long)]
@@ -342,6 +376,31 @@ enum Commands {
     Benchmark {
         #[command(subcommand)]
         bench_type: BenchCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCommands {
+    #[command(
+        about = "Configure periodic checks",
+        group = ArgGroup::new("consent").required(true).args(["enable", "disable"]).multiple(false)
+    )]
+    Configure {
+        #[arg(long, help = "Enable periodic release checks")]
+        enable: bool,
+        #[arg(long, help = "Disable periodic release checks")]
+        disable: bool,
+        #[arg(long, default_value_t = 7, help = "Days between release checks")]
+        interval_days: i64,
+        #[arg(long, value_parser = ["uv-tool", "pipx", "pip"], help = "Installer used for upgrade plans")]
+        installer: Option<String>,
+    },
+    #[command(about = "Explicitly check the latest stable release")]
+    Check,
+    #[command(about = "Show the exact upgrade plan without applying it")]
+    Plan {
+        #[arg(long, value_parser = ["uv-tool", "pipx", "pip"], help = "Installer used for upgrade plans")]
+        installer: Option<String>,
     },
 }
 
@@ -1314,6 +1373,53 @@ async fn run_app(cli: Cli) -> Result<()> {
         Commands::Instructions { action } => {
             handle_instructions(action, &config)?;
         }
+        Commands::Rules {
+            host,
+            harness,
+            project,
+            mcp,
+            coordination,
+        } => {
+            println!(
+                "{}",
+                mempalace_rs::rules_cli::render_shared_brain_rules(
+                    &host,
+                    &harness,
+                    &project,
+                    &mcp,
+                    &coordination,
+                )?
+            );
+        }
+        Commands::Update { update_command } => {
+            let result = match update_command {
+                UpdateCommands::Configure {
+                    enable,
+                    disable: _,
+                    interval_days,
+                    installer,
+                } => mempalace_rs::update_cli::configure_updates(
+                    enable,
+                    interval_days,
+                    installer.as_deref(),
+                    Some(&config.config_dir),
+                )?,
+                UpdateCommands::Check => {
+                    mempalace_rs::update_cli::check_updates(
+                        true,
+                        Some(&config.config_dir),
+                        mempalace_rs::update_cli::INSTALLED_VERSION,
+                    )
+                    .await?
+                }
+                UpdateCommands::Plan { installer } => mempalace_rs::update_cli::prepare_upgrade(
+                    Some(&config.config_dir),
+                    mempalace_rs::update_cli::INSTALLED_VERSION,
+                    installer.as_deref(),
+                ),
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Commands::Compress { wing } => {
             let storage = open_storage(&config)?;
             storage.compress_drawers(&config, wing).await?;
@@ -1841,6 +1947,32 @@ mod tests {
         assert!(Cli::try_parse_from(["mempalace", "hallways", "build", "--wing", "w"]).is_ok());
         assert!(Cli::try_parse_from(["mempalace", "instructions", "search", "foo"]).is_ok());
         assert!(Cli::try_parse_from(["mempalace", "instructions", "use", "foo"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "mempalace",
+            "rules",
+            "--host",
+            "windows",
+            "--harness",
+            "claude",
+            "--project",
+            "mempalace",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "update", "plan"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "mempalace",
+            "update",
+            "configure",
+            "--enable",
+            "--installer",
+            "uv-tool",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["mempalace", "update", "configure"]).is_err());
+        assert!(Cli::try_parse_from(
+            ["mempalace", "update", "configure", "--enable", "--disable",]
+        )
+        .is_err());
     }
 
     #[test]
