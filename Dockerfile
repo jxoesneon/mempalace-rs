@@ -3,16 +3,24 @@
 # Multi-stage CPU image for mempalace-rs. The default command is the MCP server
 # over stdio; pass any CLI subcommand after the image name for CLI use.
 
-FROM rust:1-bookworm AS builder
+# Debian 13 provides the glibc 2.38+/GCC 13+ linkage floor required by the
+# prebuilt ONNX Runtime archive used through fastembed/ort. The Rust 1 image
+# tracks the same stable channel as the repository CI.
+FROM rust:1-trixie AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        build-essential \
         ca-certificates \
         cmake \
+        g++ \
         libssl-dev \
         perl \
         pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && ldd --version \
+    && g++ --version \
+    && rustc --version
 
 WORKDIR /app
 ENV HOME=/root
@@ -29,7 +37,7 @@ RUN cargo build --release --locked \
     --bin download-model \
     && cargo run --release --locked --bin download-model
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 LABEL org.opencontainers.image.title="mempalace-rs" \
       org.opencontainers.image.description="Local-first AI memory: MCP server and CLI" \
@@ -37,10 +45,10 @@ LABEL org.opencontainers.image.title="mempalace-rs" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3 libstdc++6 \
+    && apt-get install -y --no-install-recommends ca-certificates libgomp1 libssl3t64 libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1000 mempalace \
-    && useradd --uid 1000 --gid 1000 --home-dir /data --create-home mempalace
+    && groupadd --gid 1001 mempalace \
+    && useradd --uid 1001 --gid 1001 --home-dir /data --create-home mempalace
 
 ENV HOME=/data \
     XDG_CONFIG_HOME=/data/.config \
