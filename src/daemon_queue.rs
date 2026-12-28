@@ -601,8 +601,12 @@ async fn execute_daemon_job(
 
 async fn daemon_worker(state: DaemonHttpState) {
     let _ = state.store.recover_running();
-    const JOB_RETENTION_DAYS: i64 = 30;
-    if let Err(err) = state.store.prune_terminal(JOB_RETENTION_DAYS) {
+    let retention_days = std::env::var("MEMPALACE_DAEMON_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(7);
+    if let Err(err) = state.store.prune_terminal(retention_days) {
         tracing::warn!("daemon terminal-job pruning failed: {}", err);
     }
     loop {

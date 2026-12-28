@@ -444,7 +444,12 @@ async fn healthz(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Re
     if request_rejected(&state, &headers) {
         return forbidden();
     }
-    axum::Json(json!({"ok": true, "status": "ok"})).into_response()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "ok\n",
+    )
+        .into_response()
 }
 
 async fn statusz(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Response {
@@ -571,12 +576,40 @@ async fn logstream_stream(State(state): State<Arc<ServeState>>, headers: HeaderM
         .into_response()
 }
 
+async fn mcp_method_not_allowed(
+    State(state): State<Arc<ServeState>>,
+    headers: HeaderMap,
+) -> Response {
+    if request_rejected(&state, &headers) {
+        return forbidden();
+    }
+    if !authorized(&headers, &state.token) {
+        return unauthorized();
+    }
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        Body::empty(),
+    )
+        .into_response()
+}
+
 fn build_router(state: Arc<ServeState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/statusz", get(statusz))
-        .route("/mcp", post(mcp_endpoint))
-        .route("/mcp/light", post(light_mcp_endpoint))
+        .route(
+            "/mcp",
+            post(mcp_endpoint)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_method_not_allowed),
+        )
+        .route(
+            "/mcp/light",
+            post(light_mcp_endpoint)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_method_not_allowed),
+        )
         .route("/logstream/stream", get(logstream_stream))
         .layer(DefaultBodyLimit::max(HTTP_MAX_REQUEST_BYTES))
         .with_state(state)

@@ -1193,7 +1193,8 @@ fn daemon_http_config(
     config: &MempalaceConfig,
     port: u16,
 ) -> mempalace_rs::daemon::DaemonHttpConfig {
-    let palace_path = config.palace_dir();
+    let raw_palace_path = config.resolved_palace_path();
+    let palace_path = std::path::absolute(&raw_palace_path).unwrap_or(raw_palace_path);
     let daemon_probe = mempalace_rs::daemon::Daemon::new(mempalace_rs::daemon::DaemonConfig::new(
         &palace_path,
         &config.config_dir,
@@ -1283,7 +1284,7 @@ async fn handle_daemon_command(
                 .append(true)
                 .open(&log_path)?;
             let exe = std::env::current_exe()?;
-            let palace = config.palace_dir().to_string_lossy().to_string();
+            let palace = config.resolved_palace_path().to_string_lossy().to_string();
             #[cfg(windows)]
             clear_inherited_stdio_handles();
             let mut command = std::process::Command::new(exe);
