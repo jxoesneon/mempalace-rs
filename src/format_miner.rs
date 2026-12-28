@@ -324,7 +324,7 @@ fn extract_docx(path: &Path) -> Result<(Option<String>, ExtractionStatus)> {
 
     for i in 0..archive.len() {
         let mut zip_file = archive.by_index(i)?;
-        let name = zip_file.name().to_lowercase();
+        let name = zip_file.name()?.to_lowercase();
         if name == "word/document.xml"
             || name.starts_with("word/document") && name.ends_with(".xml")
         {
@@ -401,7 +401,7 @@ fn extract_xlsx(path: &Path) -> Result<(Option<String>, ExtractionStatus)> {
     let mut shared_strings = String::new();
     for i in 0..archive.len() {
         let mut zip_file = archive.by_index(i)?;
-        let name = zip_file.name().to_lowercase();
+        let name = zip_file.name()?.to_lowercase();
         if name == "xl/sharedstrings.xml" {
             let mut buf = String::new();
             zip_file.read_to_string(&mut buf)?;
@@ -415,7 +415,7 @@ fn extract_xlsx(path: &Path) -> Result<(Option<String>, ExtractionStatus)> {
     let mut inline_text = String::new();
     for i in 0..archive.len() {
         let mut zip_file = archive.by_index(i)?;
-        let name = zip_file.name().to_lowercase();
+        let name = zip_file.name()?.to_lowercase();
         if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
             let mut buf = String::new();
             zip_file.read_to_string(&mut buf)?;
@@ -449,7 +449,7 @@ fn extract_pptx(path: &Path) -> Result<(Option<String>, ExtractionStatus)> {
 
     for i in 0..archive.len() {
         let mut zip_file = archive.by_index(i)?;
-        let name = zip_file.name().to_lowercase();
+        let name = zip_file.name()?.to_lowercase();
         if name.starts_with("ppt/slides/") && name.ends_with(".xml") {
             let mut buf = String::new();
             zip_file.read_to_string(&mut buf)?;
@@ -580,7 +580,7 @@ fn extract_epub(path: &Path) -> Result<(Option<String>, ExtractionStatus)> {
     if content_files.is_empty() {
         // Fallback: read every HTML/XHTML file in the archive.
         for i in 0..archive.len() {
-            let name = archive.by_index(i)?.name().to_string();
+            let name = archive.by_index(i)?.name()?.into_owned();
             let lower = name.to_lowercase();
             if lower.ends_with(".html") || lower.ends_with(".xhtml") || lower.ends_with(".htm") {
                 content_files.push(name);
