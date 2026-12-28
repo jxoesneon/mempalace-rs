@@ -175,8 +175,18 @@ async fn serve_self_signed_tls_dev_path_starts_and_serves_healthz() {
         .join("dev-cert.pem")
         .is_file());
 
+    let cert_pem = std::fs::read(
+        config
+            .config_dir
+            .join("serve")
+            .join("tls")
+            .join("dev-cert.pem"),
+    )
+    .expect("generated dev certificate");
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&cert_pem).expect("dev certificate pem"),
+        )
         .connect_timeout(Duration::from_secs(2))
         .build()
         .expect("TLS test client");
