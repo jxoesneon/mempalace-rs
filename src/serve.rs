@@ -26,7 +26,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use futures::StreamExt;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
@@ -942,8 +941,44 @@ pub async fn start_serve_with_mcp(
         enforce_host_pin: is_loopback_host(&config.host),
         allowed_hosts: allowed_host_values(&config.host, addr.port()),
     });
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let shutdown_notify = Arc::new(Notify::new());
+
+    // RFC 004 pull loop: the HTTP transport is the hub that converges
+    // peers.json replicas. CLI/stdin processes read the estate through the
+    // shared in-process handle; cross-process estate publishing remains a
+    // documented later parity piece.
+    if !crate::mesh_sync::load_peers(&config.mempalace.palace_dir())
+        .unwrap_or_default()
+        .is_empty()
+    {
+        let sync_ls = state.full_mcp.logstream();
+        let sync_estate = state.full_mcp.mesh_estate();
+        let sync_palace = config.mempalace.palace_dir();
+        let sync_shutdown = Arc::clone(&shutdown_notify);
+        tokio::spawn(async move {
+            let interval = std::env::var("MEMPALACE_SYNC_INTERVAL")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|seconds| *seconds > 0.0)
+                .unwrap_or(15.0);
+            loop {
+                match crate::mesh_sync::sync_all(&sync_ls, &sync_palace).await {
+                    Ok(results) => {
+                        for stats in &results {
+                            sync_estate.record_peer_sync(stats);
+                        }
+                    }
+                    Err(err) => tracing::warn!("mesh sync round failed: {}", err),
+                }
+                tokio::select! {
+                    _ = sync_shutdown.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs_f64(interval)) => {}
+                }
+            }
+        });
+    }
+
     let scheme = if tls_acceptor.is_some() {
         "https"
     } else {

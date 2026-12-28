@@ -321,6 +321,128 @@ pub async fn sync_all(ls: &Logstream, palace_path: &Path) -> Result<Vec<Value>> 
     Ok(results)
 }
 
+/// Process-local mesh estate observed by the serve sync loop (RFC 004 A.1).
+/// Values are whole-entry replacements so readers never observe a half-updated
+/// peer record.
+#[derive(Debug, Default)]
+pub struct MeshEstate {
+    peers: std::sync::Mutex<HashMap<String, Value>>,
+    profiles: std::sync::Mutex<HashMap<String, Value>>,
+}
+
+fn utc_now_z() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+impl MeshEstate {
+    fn merge_profiles_into(profiles: &mut HashMap<String, Value>, incoming: Option<&Value>) {
+        let Some(object) = incoming.and_then(Value::as_object) else {
+            return;
+        };
+        for (origin, profile) in object {
+            if origin.is_empty() || !profile.is_object() {
+                continue;
+            }
+            let replace = match profiles.get(origin) {
+                Some(prior) => {
+                    prior
+                        .get("advertised_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        < profile
+                            .get("advertised_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                }
+                None => true,
+            };
+            if replace {
+                profiles.insert(origin.clone(), profile.clone());
+            }
+        }
+    }
+
+    /// Fold one peer round outcome into the estate. `stats` is the shape
+    /// returned by [`sync_with_peer`], plus the caller's `peer_name`.
+    pub fn record_peer_sync(&self, stats: &Value) {
+        let name = stats
+            .get("peer_name")
+            .and_then(Value::as_str)
+            .or_else(|| stats.get("peer_url").and_then(Value::as_str))
+            .unwrap_or("?")
+            .to_string();
+        let now = utc_now_z();
+        let mut peers = self.peers.lock().unwrap_or_else(|err| err.into_inner());
+        let prior = peers.get(&name).cloned().unwrap_or_else(|| json!({}));
+        let entry = if let Some(error) = stats.get("error").and_then(Value::as_str) {
+            json!({
+                "url": stats.get("peer_url").cloned().unwrap_or_else(|| prior.get("url").cloned().unwrap_or(Value::Null)),
+                "replica_id": prior.get("replica_id").cloned().unwrap_or(Value::Null),
+                "reachable": false,
+                "last_error": error,
+                "last_error_at": now,
+                "last_success_at": prior.get("last_success_at").cloned().unwrap_or(Value::Null),
+                "remote_version_vector": prior.get("remote_version_vector").cloned().unwrap_or(Value::Null),
+                "profile": prior.get("profile").cloned().unwrap_or(Value::Null),
+            })
+        } else {
+            let entry = json!({
+                "url": stats.get("peer_url").cloned().unwrap_or(Value::Null),
+                "replica_id": stats.get("peer_replica").cloned().unwrap_or(Value::Null),
+                "reachable": true,
+                "last_error": Value::Null,
+                "last_error_at": prior.get("last_error_at").cloned().unwrap_or(Value::Null),
+                "last_success_at": now,
+                "last_pulled_events": stats.get("pulled_events").cloned().unwrap_or_else(|| json!(0)),
+                "last_pulled_artifacts": stats.get("pulled_artifacts").cloned().unwrap_or_else(|| json!(0)),
+                "remote_version_vector": stats.get("remote_version_vector").cloned().unwrap_or_else(|| json!({})),
+                "profile": stats.get("remote_profile").cloned().unwrap_or_else(|| prior.get("profile").cloned().unwrap_or(Value::Null)),
+            });
+            drop(peers);
+            let mut profiles = self.profiles.lock().unwrap_or_else(|err| err.into_inner());
+            Self::merge_profiles_into(&mut profiles, stats.get("remote_profiles"));
+            if let (Some(replica), Some(profile)) = (
+                stats.get("peer_replica").and_then(Value::as_str),
+                stats.get("remote_profile"),
+            ) {
+                let mut one = Map::new();
+                one.insert(replica.to_string(), profile.clone());
+                Self::merge_profiles_into(&mut profiles, Some(&Value::Object(one)));
+            }
+            drop(profiles);
+            peers = self.peers.lock().unwrap_or_else(|err| err.into_inner());
+            entry
+        };
+        peers.insert(name, entry);
+    }
+
+    pub fn peer_state(&self, name: &str) -> Option<Value> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    pub fn in_process(&self) -> bool {
+        !self
+            .peers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_empty()
+    }
+
+    pub fn profiles_snapshot(&self, self_replica: &str, self_profile: &Value) -> Value {
+        let mut profiles = self
+            .profiles
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        profiles.insert(self_replica.to_string(), self_profile.clone());
+        json!(profiles)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

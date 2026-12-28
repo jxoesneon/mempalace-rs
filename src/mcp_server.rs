@@ -30,6 +30,7 @@ use crate::dialect::Dialect;
 use crate::diary;
 use crate::events::{EventAppend, EventFilter, Logstream};
 use crate::knowledge_graph::KnowledgeGraph;
+use crate::mesh_sync::MeshEstate;
 use crate::palace_graph::PalaceGraph;
 use crate::searcher::Searcher;
 use crate::searcher::{SearchOptions, SearchStrategy};
@@ -74,6 +75,7 @@ struct JsonRpcError {
 pub struct McpServer {
     config: MempalaceConfig,
     logstream: Logstream,
+    mesh_estate: Arc<MeshEstate>,
     searcher: Arc<Searcher>,
     kg: Arc<Mutex<KnowledgeGraph>>,
     kg_path: PathBuf,
@@ -453,6 +455,7 @@ impl McpServer {
         }
 
         let logstream = Logstream::for_palace_dir(&config.palace_dir())?;
+        let mesh_estate = Arc::new(MeshEstate::default());
         let custom_emotions = config.load_emotions_map();
         let dialect = Dialect::with_custom_emotions(None, None, custom_emotions);
 
@@ -462,6 +465,7 @@ impl McpServer {
         Ok(Self {
             config,
             logstream,
+            mesh_estate,
             searcher,
             kg: Arc::new(Mutex::new(kg)),
             kg_path,
@@ -482,6 +486,7 @@ impl McpServer {
             let _ = ensure_kg_schema(&conn);
         }
         let logstream = Logstream::for_palace_dir(&config.palace_dir()).unwrap();
+        let mesh_estate = Arc::new(MeshEstate::default());
         let pg = PalaceGraph::new();
         let dialect = Dialect::default();
         let semaphore = Arc::new(Semaphore::new(10));
@@ -489,6 +494,7 @@ impl McpServer {
         Self {
             config,
             logstream,
+            mesh_estate,
             searcher,
             kg: Arc::new(Mutex::new(kg)),
             kg_path,
@@ -507,6 +513,11 @@ impl McpServer {
     /// and CLI subcommands.
     pub fn logstream(&self) -> Logstream {
         self.logstream.clone()
+    }
+
+    /// Process-local RFC 004 mesh estate updated by the serve sync loop.
+    pub fn mesh_estate(&self) -> Arc<MeshEstate> {
+        Arc::clone(&self.mesh_estate)
     }
 
     /// Serves MCP over stdio until the client disconnects.
@@ -814,153 +825,155 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "mempalace_task_create",
-            "description": "Create an explicit structured task event for a named agent and return its launch handoff text. Optional durable payload for the coordination logstream. Emits task.request (status open) and returns the handoff text plus the event id in one response. When `to_agent` is `*`, the task is explicitly open for any agent to claim. Use only when the task should survive in the palace, sync mesh-wide, and be claimable later. Skip it for quick chat-local handoffs.",
+            "name": "mempalace_event_append",
+            "description": "Append an immutable agent-coordination event to the logstream (RFC 003). Use for delegating work (task.request), replying (task.reply), and announcing artifacts (patch.ready). Events are append-only; corrections are new events.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Project name" },
+                    "type": { "type": "string", "description": "Event type, e.g. 'task.request', 'task.reply', 'patch.ready'" },
+                    "stream": { "type": "string", "description": "Logical stream, e.g. 'project/mempalace' or 'shared_agent_brain'" },
+                    "room": { "type": "string", "description": "Sub-channel, e.g. 'delegation', 'patches', 'reviews', 'status'" },
+                    "topic": { "type": "string", "description": "Topic to group related work/sub-team, e.g. 'auth-v2', 'ui-redesign' (optional)" },
+                    "from_agent": { "type": "string", "description": "Writer agent identity" },
+                    "to_agent": { "type": "string", "description": "Target agent, or '*' for broadcast (optional)" },
+                    "correlation_id": { "type": "string", "description": "Task/conversation id tying request and reply events (optional)" },
+                    "branch": { "type": "string", "description": "Git branch, when relevant (optional)" },
+                    "base_commit": { "type": "string", "description": "Git commit the work started from (optional)" },
+                    "status": { "type": "string", "description": "One of: open, claimed, ready, applied, blocked, failed, superseded (optional)" },
+                    "body": { "type": "string", "description": "Verbatim human-readable content (optional, max 256 KiB)" },
+                    "metadata": { "type": "object", "description": "Extra structured fields, stored verbatim (optional)" },
+                    "artifact_ids": { "type": "array", "items": { "type": "string" }, "description": "Ids of already-stored artifacts to reference (optional)" }
+                },
+                "required": ["type", "stream", "room", "from_agent"]
+            }
+        },
+        {
+            "name": "mempalace_task_create",
+            "description": "Create a complete immutable task.request for another agent and return its exact stored event plus one short ready-to-paste handoff line. Use this instead of assembling raw task fields, especially when connected to a remote shared-brain hub. The caller must preview the exact task with the user before this append.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project routing name" },
                     "from_agent": { "type": "string", "description": "Requesting agent identity" },
-                    "to_agent": { "type": "string", "description": "Destination agent identity, or '*' to leave the task open for any agent" },
-                    "goal": { "type": "string", "description": "Task goal" },
-                    "branch": { "type": "string", "description": "Execution branch for the implementation worktree" },
-                    "base_commit": { "type": "string", "description": "Starting commit for the implementation worktree" },
-                    "done": { "type": "string", "description": "Definition of done" }
+                    "to_agent": { "type": "string", "description": "Worker agent identity" },
+                    "goal": { "type": "string", "description": "Exact verbatim task goal" },
+                    "branch": { "type": "string", "description": "Git branch for the work" },
+                    "base_commit": { "type": "string", "description": "Immutable hexadecimal commit id the worker must start from; branches and tags are rejected" },
+                    "done": { "type": "string", "description": "Exact verbatim definition of done" }
                 },
                 "required": ["project", "from_agent", "to_agent", "goal", "branch", "base_commit", "done"]
             }
         },
         {
-            "name": "mempalace_event_append",
-            "description": "Append an event to the append-only cross-agent coordination stream. Use for machine-readable coordination (task lifecycle, patch availability, apply outcomes); prefer drawers for knowledge. Events sync mesh-wide via RFC 004 anti-entropy.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "event_type": { "type": "string", "description": "Event type, e.g. task.request, patch.ready, patch.applied" },
-                    "stream": { "type": "string", "description": "Stream namespace, e.g. project/palace" },
-                    "room": { "type": "string", "description": "Room within the stream, e.g. delegation, patches, audit" },
-                    "from_agent": { "type": "string", "description": "Emitting agent identity" },
-                    "to_agent": { "type": "string", "description": "Optional destination agent identity ('*' for broadcast)" },
-                    "topic": { "type": "string", "description": "Optional topic within the room" },
-                    "correlation_id": { "type": "string", "description": "Optional correlation id (e.g. task_x) tying a request/response pair" },
-                    "branch": { "type": "string", "description": "Optional git branch name" },
-                    "base_commit": { "type": "string", "description": "Optional base commit the patch applies onto" },
-                    "status": { "type": "string", "description": "Optional status: open, claimed, ready, applied, blocked, failed, superseded" },
-                    "body": { "type": "string", "description": "Optional human-readable body (max 256 KiB)" },
-                    "metadata": { "type": "object", "description": "Optional JSON metadata (max 64 KiB serialized)" },
-                    "artifact_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional artifact ids to attach" }
-                },
-                "required": ["event_type", "stream", "room", "from_agent"]
-            }
-        },
-        {
             "name": "mempalace_event_list",
-            "description": "List recent coordination events matching filters. Returns full bodies; use preview=true for a quick scan.",
+            "description": "List agent-coordination events with structured filters. Defaults to order='desc' (newest events first) when since_event_id is omitted (e.g. for sweeping recent inbox or inspecting recent history); defaults to order='asc' (chronological forward order) when resuming from since_event_id. Explicit order always overrides this default. Use since_event_id as the resume cursor: it means strictly AFTER that event in append order (rowid > anchor), so it cannot skip anything. For reverse/historical paging, use before_event_id (rowid < anchor). Do NOT resume with since_created_at — a peer's event syncs in whenever it arrives, so it can already be older than a timestamp cursor and be missed permanently; since_created_at is a time window ('what happened today'), not a cursor. Pass preview=true when sweeping a busy stream. to_agent=<you> also matches '*' broadcasts. writer=<agent> filters by who wrote an event; from_agent is your identity and never filters. To wait for future events, use mempalace_event_wait.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "stream": { "type": "string" },
-                    "room": { "type": "string" },
-                    "topic": { "type": "string" },
-                    "event_type": { "type": "string" },
-                    "to_agent": { "type": "string", "description": "Filter events addressed to this agent ('*' matches broadcast-only)" },
-                    "writer": { "type": "string", "description": "Filter events emitted by this agent" },
-                    "correlation_id": { "type": "string" },
-                    "status": { "type": "string" },
-                    "since_event_id": { "type": "string", "description": "Only events after this id" },
-                    "before_event_id": { "type": "string", "description": "Only events before this id" },
-                    "since_created_at": { "type": "string", "description": "ISO-8601 lower bound on created_at" },
-                    "limit": { "type": "integer", "default": 50, "maximum": 500 },
-                    "preview": { "type": "boolean", "default": false, "description": "If true, truncate bodies to 200 chars" },
-                    "order": { "type": "string", "enum": ["asc", "desc"], "default": "desc" }
+                    "stream": { "type": "string", "description": "Filter by stream (optional)" },
+                    "room": { "type": "string", "description": "Filter by room (optional)" },
+                    "topic": { "type": "string", "description": "Filter by topic (optional)" },
+                    "type": { "type": "string", "description": "Filter by event type (optional)" },
+                    "to_agent": { "type": "string", "description": "Filter by target agent; also matches '*' broadcasts (optional)" },
+                    "from_agent": { "type": "string", "description": "Your agent identity (optional). NOT a filter: it never narrows the result. To filter by who wrote an event use writer." },
+                    "writer": { "type": "string", "description": "Filter by the agent that wrote the event (optional)" },
+                    "correlation_id": { "type": "string", "description": "Filter by correlation id (optional)" },
+                    "status": { "type": "string", "description": "Filter by status (optional)" },
+                    "since_event_id": { "type": "string", "description": "Return only events strictly after this event id in append order (optional)" },
+                    "before_event_id": { "type": "string", "description": "Return only events strictly before this event id in append order (optional)" },
+                    "since_created_at": { "type": "string", "description": "Time window filter, inclusive: events created at or after this time (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, optional). NOT a resume cursor — use since_event_id for that; a timestamp cursor silently drops peer events that sync in late. Dedup by id when using this." },
+                    "limit": { "type": "integer", "description": "Max events to return (default 50)" },
+                    "order": { "type": "string", "description": "'desc' (newest first, default without cursor) or 'asc' (chronological forward, default with since_event_id, optional)" },
+                    "preview": { "type": "boolean", "description": "Truncate each event body to a short excerpt (marks body_truncated + body_length) so scanning many events stays cheap. since_event_id is strictly AFTER that id, so do not pass the truncated event's own id to re-fetch it — repeat the original filters with preview=false (default false)" }
                 }
             }
         },
         {
             "name": "mempalace_event_wait",
-            "description": "Block until at least one event matching the filters appears, or the timeout elapses. Returns immediately if matching events already exist.",
+            "description": "Block until a matching coordination event exists or the timeout expires (default 60s, max 5 minutes). Returns {timed_out: true, events: []} on timeout — a normal result, not an error. This is the right tool for actively waiting on a correlation_id you delegated or claimed. It already backs off internally, so do not wrap it in a tight retry loop: on timeout just call it again with since_event_id updated to the last event you processed. For long-lived consumers (daemons, dashboards) prefer the push stream at GET /logstream/stream, which takes the live-tail filter subset and the same since_event_id resume.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "timeout_ms": { "type": "integer", "default": 30000, "maximum": 300000 },
-                    "stream": { "type": "string" },
-                    "room": { "type": "string" },
-                    "topic": { "type": "string" },
-                    "event_type": { "type": "string" },
-                    "to_agent": { "type": "string" },
-                    "writer": { "type": "string" },
-                    "correlation_id": { "type": "string" },
-                    "status": { "type": "string" },
-                    "since_event_id": { "type": "string" },
-                    "since_created_at": { "type": "string" },
-                    "limit": { "type": "integer", "default": 50, "maximum": 500 }
+                    "stream": { "type": "string", "description": "Filter by stream (optional)" },
+                    "room": { "type": "string", "description": "Filter by room (optional)" },
+                    "topic": { "type": "string", "description": "Filter by topic (optional)" },
+                    "type": { "type": "string", "description": "Filter by event type (optional)" },
+                    "to_agent": { "type": "string", "description": "Filter by target agent; also matches '*' broadcasts (optional)" },
+                    "from_agent": { "type": "string", "description": "Your agent identity (optional). NOT a filter: it never narrows the result. To filter by who wrote an event use writer." },
+                    "writer": { "type": "string", "description": "Filter by the agent that wrote the event (optional)" },
+                    "correlation_id": { "type": "string", "description": "Filter by correlation id (optional)" },
+                    "status": { "type": "string", "description": "Filter by status (optional)" },
+                    "since_event_id": { "type": "string", "description": "Only match events strictly after this event id (optional)" },
+                    "since_created_at": { "type": "string", "description": "Time window filter, inclusive (optional). NOT a resume cursor — use since_event_id, which cannot skip a late-syncing peer event." },
+                    "timeout_ms": { "type": "integer", "description": "How long to wait in milliseconds (default 60000, max 300000)" },
+                    "limit": { "type": "integer", "description": "Max events to return when matches exist (default 50)" }
                 }
             }
         },
         {
             "name": "mempalace_event_ack",
-            "description": "Acknowledge an event in its correlation thread as that thread's next state transition. Emits an event.ack addressed back to the original sender with matching correlation_id; status defaults to applied.",
+            "description": "Acknowledge a coordination event: appends a new event.ack routed back to the original writer with the correlation id copied. Never mutates the target event.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "event_id": { "type": "string", "description": "Event id being acknowledged" },
+                    "event_id": { "type": "string", "description": "Id of the event to acknowledge" },
                     "from_agent": { "type": "string", "description": "Acknowledging agent identity" },
-                    "status": { "type": "string", "description": "Lifecycle status: open, claimed, ready, applied, blocked, failed, superseded (default applied)" },
-                    "body": { "type": "string", "description": "Optional human-readable note" },
-                    "topic": { "type": "string", "description": "Optional topic override" }
+                    "status": { "type": "string", "description": "One of: open, claimed, ready, applied, blocked, failed, superseded (optional)" },
+                    "body": { "type": "string", "description": "Verbatim ack notes (optional)" },
+                    "topic": { "type": "string", "description": "Topic override (defaults to target event's topic, optional)" }
                 },
                 "required": ["event_id", "from_agent"]
             }
         },
         {
             "name": "mempalace_artifact_put",
-            "description": "Store verbatim content as a durable artifact (patch, file, log, json, note). Content is sha256-verified on write and on mesh replication; max 4 MiB.",
+            "description": "Store exact artifact content (unified diff patch, file, log, json, note) for agent handoffs. Returns id, sha256, and size_bytes. UTF-8 text only, max 4 MiB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["patch", "file", "log", "json", "note"] },
-                    "content": { "type": "string", "description": "Verbatim content" },
-                    "created_by": { "type": "string", "description": "Agent identity" },
-                    "metadata": { "type": "object", "description": "Optional JSON metadata" }
+                    "kind": { "type": "string", "description": "One of: patch, file, log, json, note" },
+                    "content": { "type": "string", "description": "Exact artifact content" },
+                    "created_by": { "type": "string", "description": "Writer agent identity" },
+                    "metadata": { "type": "object", "description": "Extra structured fields, e.g. branch/base_commit (optional)" }
                 },
                 "required": ["kind", "content", "created_by"]
             }
         },
         {
             "name": "mempalace_artifact_get",
-            "description": "Fetch an artifact by id. Returns the full verbatim content plus sha256, size, and provenance metadata.",
+            "description": "Fetch a coordination artifact by id — exact content plus sha256 for verification.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "artifact_id": { "type": "string" }
+                    "artifact_id": { "type": "string", "description": "Artifact id to fetch" }
                 },
                 "required": ["artifact_id"]
             }
         },
         {
             "name": "mempalace_patch_submit",
-            "description": "Store a unified-diff patch as an artifact and emit patch.ready in one call — the standard hand-off flow.",
+            "description": "Convenience: store a patch artifact and append its patch.ready event in one call. Use when handing completed work to another agent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "content": { "type": "string", "description": "Unified diff content" },
-                    "from_agent": { "type": "string", "description": "Authoring agent identity" },
-                    "stream": { "type": "string", "description": "Stream namespace" },
-                    "room": { "type": "string", "default": "patches" },
-                    "to_agent": { "type": "string" },
-                    "correlation_id": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "base_commit": { "type": "string" },
-                    "body": { "type": "string" },
-                    "metadata": { "type": "object" },
-                    "topic": { "type": "string" }
+                    "from_agent": { "type": "string", "description": "Submitting agent identity" },
+                    "stream": { "type": "string", "description": "Logical stream, e.g. 'project/mempalace'" },
+                    "room": { "type": "string", "description": "Sub-channel (default 'patches')" },
+                    "topic": { "type": "string", "description": "Topic name (optional)" },
+                    "to_agent": { "type": "string", "description": "Target agent or '*' (optional)" },
+                    "correlation_id": { "type": "string", "description": "Task id tying this patch to its request (optional)" },
+                    "branch": { "type": "string", "description": "Git branch (optional)" },
+                    "base_commit": { "type": "string", "description": "Git commit the patch applies to (optional)" },
+                    "body": { "type": "string", "description": "Verbatim notes (optional)" },
+                    "metadata": { "type": "object", "description": "Extra structured fields (optional)" }
                 },
                 "required": ["content", "from_agent", "stream"]
             }
         },
         {
             "name": "mempalace_mesh_peers",
-            "description": "Return this palace's live mesh estate as JSON: replica id, its self-declared Agentic Estate profile, every estate profile it has replicated so far keyed by origin replica, peers.json shape, and mesh-wide origins still missing a profile. The fleet-wide source of truth for which agents are connected, what wing/room they own, which models they run, their host OS/arch, each palace's drawer count, and which roles they fill — estate entries are first-class self-descriptions, not just transport records.",
+            "description": "Mesh estate snapshot (RFC 004): this replica's identity, version vector and node profile; each configured peer's reachability, last sync outcome, remote version vector and advertised profile; origins known only transitively; origin_profiles keyed by replica_id; and estate_source saying whether the peer status was observed in this process or published by the palace's hub (with published_at and whether that hub is still alive). Exactly the GET /sync/peers payload — tokens are never included.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1696,6 +1709,13 @@ impl McpServer {
         Self::coord_string(args, key).ok_or_else(|| anyhow!("Missing required argument: {key}"))
     }
 
+    fn coord_required_present(args: &Value, key: &str) -> Result<String> {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("Missing required argument: {key}"))
+    }
+
     fn coord_error(err: anyhow::Error) -> Value {
         json!({"success": false, "error": err.to_string()})
     }
@@ -1705,7 +1725,8 @@ impl McpServer {
             stream: Self::coord_string(args, "stream"),
             room: Self::coord_string(args, "room"),
             topic: Self::coord_string(args, "topic"),
-            event_type: Self::coord_string(args, "event_type"),
+            event_type: Self::coord_string(args, "type")
+                .or_else(|| Self::coord_string(args, "event_type")),
             to_agent: Self::coord_string(args, "to_agent"),
             from_agent: Self::coord_string(args, "writer"),
             correlation_id: Self::coord_string(args, "correlation_id"),
@@ -1717,7 +1738,7 @@ impl McpServer {
         }
     }
 
-    pub async fn mempalace_task_create(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_task_create(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
             let project = Self::coord_required(&args, "project")?;
             let from_agent = Self::coord_required(&args, "from_agent")?;
@@ -1747,7 +1768,7 @@ impl McpServer {
         }
     }
 
-    pub async fn mempalace_event_append(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_event_append(&self, args: &Value) -> Result<Value> {
         let input = (|| -> Result<EventAppend> {
             let artifact_ids = match args.get("artifact_ids") {
                 Some(Value::Array(values)) => values
@@ -1766,7 +1787,9 @@ impl McpServer {
                 None => Vec::new(),
             };
             Ok(EventAppend {
-                event_type: Self::coord_required(&args, "event_type")?,
+                event_type: Self::coord_string(args, "type")
+                    .or_else(|| Self::coord_string(args, "event_type"))
+                    .ok_or_else(|| anyhow!("Missing required argument: type"))?,
                 stream: Self::coord_required(&args, "stream")?,
                 room: Self::coord_required(&args, "room")?,
                 topic: Self::coord_string(&args, "topic"),
@@ -1787,9 +1810,15 @@ impl McpServer {
         }
     }
 
-    pub async fn mempalace_event_list(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_event_list(&self, args: &Value) -> Result<Value> {
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let filter = Self::event_filter_from_args(&args, Some("desc"));
+        let default_order = if Self::coord_string(&args, "since_event_id").is_some() {
+            "asc"
+        } else {
+            "desc"
+        };
+        let mut filter = Self::event_filter_from_args(&args, Some(default_order));
+        filter.order = Self::coord_string(&args, "order").or(filter.order);
         match self.logstream.list_events(&filter, limit) {
             Ok(mut events) => {
                 let count = events.len();
@@ -1800,26 +1829,34 @@ impl McpServer {
                 {
                     for event in &mut events {
                         if let Some(body) = event.get("body").and_then(Value::as_str) {
-                            if body.chars().count() > CONTENT_PREVIEW_CHARS {
+                            let body_length = body.chars().count();
+                            if body_length > CONTENT_PREVIEW_CHARS {
                                 let preview =
                                     body.chars().take(CONTENT_PREVIEW_CHARS).collect::<String>();
-                                event["body"] = json!(format!("{preview}…"));
-                                event["body_preview"] = json!(true);
+                                event["body"] = json!(preview);
+                                event["body_truncated"] = json!(true);
+                                event["body_length"] = json!(body_length);
                             }
                         }
                     }
                 }
-                Ok(json!({"events": events, "count": count}))
+                let mut result = json!({"events": events, "count": count});
+                if Self::coord_string(&args, "from_agent").is_some()
+                    && Self::coord_string(&args, "writer").is_none()
+                {
+                    result["note"] = json!("from_agent is your identity and does not filter event_list/event_wait. Filter by who wrote an event with writer=<agent>; for your inbox use to_agent=<you>.");
+                }
+                Ok(result)
             }
-            Err(err) => Ok(json!({"events": [], "count": 0, "error": err.to_string()})),
+            Err(err) => Ok(json!({"error": err.to_string()})),
         }
     }
 
-    pub async fn mempalace_event_wait(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_event_wait(&self, args: &Value) -> Result<Value> {
         let timeout_ms = args
             .get("timeout_ms")
             .and_then(Value::as_u64)
-            .unwrap_or(30_000);
+            .unwrap_or(60_000);
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
         let filter = Self::event_filter_from_args(&args, None);
         match self.logstream.wait_events(timeout_ms, &filter, limit).await {
@@ -1830,20 +1867,18 @@ impl McpServer {
                     .map(Vec::len)
                     .unwrap_or(0);
                 result["count"] = json!(count);
-                result["note"] =
-                    json!("writer was rewritten as from_agent for the logstream filter");
+                if Self::coord_string(&args, "from_agent").is_some()
+                    && Self::coord_string(&args, "writer").is_none()
+                {
+                    result["note"] = json!("from_agent is your identity and does not filter event_list/event_wait. Filter by who wrote an event with writer=<agent>; for your inbox use to_agent=<you>.");
+                }
                 Ok(result)
             }
-            Err(err) => Ok(json!({
-                "timed_out": true,
-                "events": [],
-                "count": 0,
-                "error": err.to_string(),
-            })),
+            Err(err) => Ok(json!({"error": err.to_string()})),
         }
     }
 
-    pub async fn mempalace_event_ack(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_event_ack(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
             let event_id = Self::coord_required(&args, "event_id")?;
             let from_agent = Self::coord_required(&args, "from_agent")?;
@@ -1858,15 +1893,15 @@ impl McpServer {
             )
         })();
         match result {
-            Ok(ack) => Ok(json!({"success": true, "ack": ack})),
+            Ok(event) => Ok(json!({"success": true, "event": event})),
             Err(err) => Ok(Self::coord_error(err)),
         }
     }
 
-    pub async fn mempalace_artifact_put(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_artifact_put(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
             let kind = Self::coord_required(&args, "kind")?;
-            let content = Self::coord_required(&args, "content")?;
+            let content = Self::coord_required_present(&args, "content")?;
             let created_by = Self::coord_required(&args, "created_by")?;
             self.logstream
                 .put_artifact(&kind, &content, &created_by, args.get("metadata"))
@@ -1877,21 +1912,21 @@ impl McpServer {
         }
     }
 
-    pub async fn mempalace_artifact_get(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_artifact_get(&self, args: &Value) -> Result<Value> {
         let artifact_id = match Self::coord_required(&args, "artifact_id") {
             Ok(id) => id,
             Err(err) => return Ok(Self::coord_error(err)),
         };
         match self.logstream.get_artifact(&artifact_id) {
-            Ok(Some(artifact)) => Ok(json!({"found": true, "artifact": artifact})),
-            Ok(None) => Ok(json!({"found": false})),
-            Err(err) => Ok(json!({"found": false, "error": err.to_string()})),
+            Ok(Some(artifact)) => Ok(json!({"artifact": artifact})),
+            Ok(None) => Ok(json!({"error": format!("artifact {artifact_id:?} not found")})),
+            Err(err) => Ok(json!({"error": err.to_string()})),
         }
     }
 
-    pub async fn mempalace_patch_submit(&self, args: Value) -> Result<Value> {
+    pub async fn mempalace_patch_submit(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
-            let content = Self::coord_required(&args, "content")?;
+            let content = Self::coord_required_present(&args, "content")?;
             let from_agent = Self::coord_required(&args, "from_agent")?;
             let stream = Self::coord_required(&args, "stream")?;
             self.logstream.submit_patch(
@@ -1947,16 +1982,30 @@ impl McpServer {
             "advertised_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
         let mut named_origins = std::collections::HashSet::from([replica_id.clone()]);
-        let peer_values = peers
-            .iter()
-            .map(|peer| {
-                let name = peer.name.clone().unwrap_or_else(|| peer.url.clone());
-                json!({
-                    "name": name,
-                    "url": peer.url,
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut peer_values = Vec::new();
+        for peer in &peers {
+            let name = peer.name.clone().unwrap_or_else(|| peer.url.clone());
+            let mut object = serde_json::Map::new();
+            object.insert("name".into(), json!(name.clone()));
+            object.insert("url".into(), json!(peer.url.clone()));
+            if let Some(state) = self.mesh_estate.peer_state(&name) {
+                if let Some(state_object) = state.as_object() {
+                    if let Some(peer_replica) = state_object
+                        .get("replica_id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        named_origins.insert(peer_replica.to_string());
+                    }
+                    for (key, value) in state_object {
+                        if key != "url" {
+                            object.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            peer_values.push(Value::Object(object));
+        }
         let mut unnamed = local_vector
             .keys()
             .filter(|origin| !named_origins.contains(*origin))
@@ -1967,8 +2016,7 @@ impl McpServer {
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .unwrap_or(15.0);
-        let mut origin_profiles = serde_json::Map::new();
-        origin_profiles.insert(replica_id.clone(), profile.clone());
+        let origin_profiles = self.mesh_estate.profiles_snapshot(&replica_id, &profile);
         Ok(json!({
             "self": {
                 "replica_id": replica_id,
@@ -1981,7 +2029,7 @@ impl McpServer {
             "origin_profiles": origin_profiles,
             "sync_interval_s": sync_interval_s,
             "estate_source": {
-                "in_process": false,
+                "in_process": self.mesh_estate.in_process(),
                 "published_at": Value::Null,
                 "writer_alive": false,
             },

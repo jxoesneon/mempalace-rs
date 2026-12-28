@@ -694,7 +694,7 @@ impl Logstream {
                 .get("correlation_id")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or(Some(event_id)),
+                .or(Some(event_id.clone())),
             status: status.map(str::to_string),
             body: body.into(),
             metadata: Some(json!({"ack_of": event_id})),
@@ -1046,10 +1046,16 @@ impl Logstream {
         if origin_replica == self.replica_id() {
             return Ok(false);
         }
-        let raw_artifact_ids = event
-            .get("artifact_ids")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("artifact_ids must be a list of artifact id strings"))?;
+        let empty_artifact_ids = Vec::new();
+        let raw_artifact_ids = match event.get("artifact_ids") {
+            None | Some(Value::Null) => &empty_artifact_ids,
+            Some(Value::Array(values)) => values,
+            Some(_) => {
+                return Err(anyhow!(
+                    "artifact_ids must be a list of artifact id strings"
+                ))
+            }
+        };
         let mut artifact_ids = Vec::new();
         for value in raw_artifact_ids {
             let id = value
