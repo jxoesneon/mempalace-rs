@@ -160,7 +160,10 @@ enum Commands {
         #[arg(long, help = "Emit integrity report as JSON")]
         json: bool,
     },
-    #[command(about = "Manage and output system instruction prompts")]
+    #[command(
+        disable_help_subcommand = true,
+        about = "Manage and output system instruction prompts"
+    )]
     Instructions {
         #[command(subcommand)]
         action: Option<InstructionsCommands>,
