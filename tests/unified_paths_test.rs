@@ -100,22 +100,27 @@ fn test_default_config_dir_env_and_xdg_precedence() {
     fs::create_dir_all(&fake_home).unwrap();
     let _guard = EnvGuard::lock_isolated(&fake_home);
 
-    // 1. Default without env vars -> ~/.mempalace
-    assert_eq!(default_config_dir(), fake_home.join(".mempalace"));
+    // 1. Default without env vars or a real legacy install -> ~/.config/mempalace.
+    assert_eq!(
+        default_config_dir(),
+        fake_home.join(".config").join("mempalace")
+    );
 
-    // 2. XDG_CONFIG_HOME used when legacy ~/.mempalace does not exist
+    // 2. Absolute XDG_CONFIG_HOME is used when no real legacy install exists.
     std::env::set_var("XDG_CONFIG_HOME", &xdg_home);
     assert_eq!(default_config_dir(), xdg_home.join("mempalace"));
 
-    // 3. Existing legacy ~/.mempalace wins when $XDG_CONFIG_HOME/mempalace does not exist
+    // 3. A bare legacy directory is not enough to hijack the XDG location.
     let legacy_dir = fake_home.join(".mempalace");
     fs::create_dir_all(&legacy_dir).unwrap();
-    assert_eq!(default_config_dir(), legacy_dir);
+    assert_eq!(default_config_dir(), xdg_home.join("mempalace"));
 
-    // 4. Existing $XDG_CONFIG_HOME/mempalace wins over legacy
+    // 4. Even an existing XDG directory loses once ~/.mempalace holds a real install.
     let xdg_mempalace = xdg_home.join("mempalace");
     fs::create_dir_all(&xdg_mempalace).unwrap();
     assert_eq!(default_config_dir(), xdg_mempalace);
+    fs::write(legacy_dir.join("config.json"), "{}").unwrap();
+    assert_eq!(default_config_dir(), legacy_dir);
 
     // 5. MEMPALACE_CONFIG_DIR always wins (including ~ expansion)
     std::env::set_var("MEMPALACE_CONFIG_DIR", &explicit_cfg);
