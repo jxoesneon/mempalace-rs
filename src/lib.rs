@@ -4,6 +4,8 @@
 //! It enables users to give their AI "memory" by mining local projects and
 //! conversations into a structured palace and knowledge graph.
 
+#![recursion_limit = "1024"]
+
 pub mod backups;
 pub mod benchmark;
 pub mod benchmarks;

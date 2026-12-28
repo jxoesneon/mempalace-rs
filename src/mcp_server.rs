@@ -1912,7 +1912,7 @@ impl McpServer {
         let revisions_purged = crate::revisions::purge_drawer_revisions(
             &self.config.palace_dir(),
             &[memory_id.to_string()],
-            record.source_file.as_deref(),
+            None,
         )?;
 
         Ok(json!({
@@ -1920,7 +1920,8 @@ impl McpServer {
             "success": true,
             "memory_id": memory_id,
             "drawer_id": memory_id.to_string(),
-            "revisions_purged": revisions_purged
+            "revisions_purged": revisions_purged,
+            "revisions_deleted": revisions_purged
         }))
     }
 
@@ -1930,8 +1931,6 @@ impl McpServer {
         let mut deleted = 0usize;
         let mut errors = 0usize;
         let mut deleted_ids: Vec<String> = Vec::new();
-        let mut deleted_sources: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
 
         {
             let mut guard = self.open_vector_storage_guard()?;
@@ -1980,9 +1979,6 @@ impl McpServer {
                 }
                 deleted += 1;
                 deleted_ids.push(id.to_string());
-                if let Some(source_file) = record.source_file.clone() {
-                    deleted_sources.insert(source_file);
-                }
                 results.push(json!({
                     "drawer_id": id.to_string(),
                     "memory_id": id,
@@ -2001,29 +1997,20 @@ impl McpServer {
         )
         .await;
 
-        let mut revisions_purged = 0usize;
-        if !deleted_ids.is_empty() {
-            for source_file in &deleted_sources {
-                revisions_purged += crate::revisions::purge_drawer_revisions(
-                    &self.config.palace_dir(),
-                    &deleted_ids,
-                    Some(source_file),
-                )?;
-            }
-            if deleted_sources.is_empty() {
-                revisions_purged += crate::revisions::purge_drawer_revisions(
-                    &self.config.palace_dir(),
-                    &deleted_ids,
-                    None,
-                )?;
-            }
-        }
+        let revisions_purged = if deleted_ids.is_empty() {
+            0
+        } else {
+            crate::revisions::purge_drawer_revisions(&self.config.palace_dir(), &deleted_ids, None)?
+        };
 
+        let result_count = results.len();
         Ok(json!({
             "results": results,
+            "count": result_count,
             "deleted": deleted,
             "errors": errors,
-            "revisions_purged": revisions_purged
+            "revisions_purged": revisions_purged,
+            "revisions_deleted": revisions_purged
         }))
     }
 
@@ -2156,7 +2143,8 @@ impl McpServer {
             "deleted": deleted,
             "skipped_protected": protected_count,
             "sample": sample,
-            "revisions_purged": revisions_purged
+            "revisions_purged": revisions_purged,
+            "revisions_deleted": revisions_purged
         }))
     }
 
@@ -2219,11 +2207,12 @@ impl McpServer {
         let room = args["room"]
             .as_str()
             .ok_or_else(|| anyhow!("room is required"))?;
+        let record = args["record"].as_bool().unwrap_or(true);
         Ok(json!(crate::tunnels::follow_tunnels(
             &self.config,
             wing,
             room,
-            true
+            record
         )?))
     }
 

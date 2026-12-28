@@ -686,7 +686,7 @@ pub async fn mine_project_with_options(
                         &store.db,
                         &config.palace_dir(),
                         &source_file,
-                        "re-mine overwrite",
+                        "remine_overwrite",
                     )?;
                 }
             }

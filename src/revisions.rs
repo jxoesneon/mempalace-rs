@@ -102,6 +102,14 @@ fn read_revisions(path: &Path) -> Result<Vec<DrawerRevision>> {
     Ok(rows)
 }
 
+pub fn is_remine_revision(row: &DrawerRevision) -> bool {
+    row.metadata
+        .get("revision_reason")
+        .and_then(Value::as_str)
+        .map(|reason| matches!(reason, "remine_overwrite" | "remine_prune"))
+        .unwrap_or(false)
+}
+
 fn write_revisions(path: &Path, rows: &[DrawerRevision]) -> Result<()> {
     if rows.is_empty() {
         match fs::remove_file(path) {
@@ -139,15 +147,10 @@ pub fn purge_drawer_revisions(
     let kept: Vec<_> = rows
         .iter()
         .filter(|row| {
+            let by_id = ids.contains(row.drawer_id.as_str()) && !is_remine_revision(row);
             let by_source = source_file.is_some()
-                && row.metadata.get("source_file").and_then(Value::as_str) == source_file
-                && row
-                    .metadata
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(|r| r.contains("re-mine") || r == "re-mine overwrite")
-                    .unwrap_or(false);
-            !ids.contains(row.drawer_id.as_str()) && !by_source
+                && row.metadata.get("source_file").and_then(Value::as_str) == source_file;
+            !by_id && !by_source
         })
         .cloned()
         .collect();
@@ -200,7 +203,7 @@ pub fn record_source_file_revisions(
                 "source_file": source_file,
                 "valid_from": valid_from,
                 "valid_to": valid_to,
-                "reason": reason,
+                "revision_reason": reason,
             })),
         )?;
         count += 1;
