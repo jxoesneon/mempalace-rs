@@ -475,12 +475,10 @@ impl VectorStorage {
     pub fn rebuild_vectors(&mut self) -> Result<usize> {
         let rows = {
             let mut stmt = self.db.prepare("SELECT id, text_content FROM memories")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         if self.vector_backend_kind == VectorBackendKind::Usearch {
