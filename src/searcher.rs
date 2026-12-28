@@ -34,10 +34,7 @@ impl Searcher {
 
         if store_guard.is_none() {
             // Graceful initialization: if it fails, we keep it as None but don't panic/err
-            if let Ok(store) = VectorStorage::new(
-                self.config.config_dir.join("vectors.db"),
-                self.config.config_dir.join("vectors.usearch"),
-            ) {
+            if let Ok(store) = VectorStorage::open_for_config(&self.config) {
                 *store_guard = Some(store);
             }
         }
@@ -55,7 +52,7 @@ impl Searcher {
         let mut store_guard = self.open_vector_storage()?;
         let store = store_guard.as_mut().unwrap();
         let id = store.add_memory(text, wing, room, source_file, source_mtime)?;
-        store.save_index(self.config.config_dir.join("vectors.usearch"))?;
+        store.save_index_for_config(&self.config)?;
         Ok(id)
     }
 
@@ -63,7 +60,7 @@ impl Searcher {
         let mut store_guard = self.open_vector_storage()?;
         let store = store_guard.as_mut().unwrap();
         store.delete_memory(memory_id)?;
-        store.save_index(self.config.config_dir.join("vectors.usearch"))?;
+        store.save_index_for_config(&self.config)?;
         Ok(())
     }
 
