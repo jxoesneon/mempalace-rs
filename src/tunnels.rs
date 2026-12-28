@@ -501,6 +501,8 @@ pub fn propose_tunnels(
     let hallways = list_hallways(config, None);
     let existing = list_tunnels(config, None)?;
     let candidates = entity_candidates(&hallways, min_count.unwrap_or(ENTITY_TUNNEL_MIN_COUNT));
+    let mut entity_spellings = candidates.keys().cloned().collect::<Vec<_>>();
+    entity_spellings.sort();
     let mut rows = Vec::new();
 
     for (entity, per_wing) in candidates {
@@ -568,7 +570,7 @@ pub fn propose_tunnels(
         "schema_version": PROPOSAL_SCHEMA_VERSION,
         "planned_at": utc_now(),
         "candidates": rows.len(),
-        "entity_spellings": [],
+        "entity_spellings": entity_spellings,
         "tunnels": chosen,
     }))
 }
@@ -662,7 +664,13 @@ pub fn prune_tunnels(config: &MempalaceConfig, apply: bool) -> Result<serde_json
     let mut dangling = 0usize;
     let mut duplicates = 0usize;
 
-    for tunnel in &tunnels {
+    let mut ordered = tunnels.iter().collect::<Vec<_>>();
+    ordered.sort_by(|a, b| {
+        b.access_count
+            .cmp(&a.access_count)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for tunnel in ordered {
         let mut bad = false;
         let mut is_generic = false;
         let mut is_dangling = false;
@@ -671,7 +679,7 @@ pub fn prune_tunnels(config: &MempalaceConfig, apply: bool) -> Result<serde_json
                 is_generic = true;
                 bad = true;
             }
-            if !wings.contains(&normalized_or_original(&end.wing)) && tunnel.kind == "explicit" {
+            if !wings.contains(&normalized_or_original(&end.wing)) {
                 is_dangling = true;
                 bad = true;
             }

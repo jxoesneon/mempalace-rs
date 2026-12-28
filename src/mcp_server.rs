@@ -910,7 +910,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         },
         {
             "name": "mempalace_create_tunnel",
-            "description": "Create a cross-wing tunnel linking two palace locations. Use when content in one project relates to another.",
+            "description": "Create a cross-wing tunnel linking two palace locations. Use when content in one project relates to another — e.g., an API design in project_api connects to a database schema in project_database.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -960,13 +960,13 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         },
         {
             "name": "mempalace_list_hallways",
-            "description": "List within-wing hallway records strongest first, paged. Optionally filter by wing.",
+            "description": "List within-wing hallway records (entity-to-entity co-occurrence links built at mine time), strongest first, paged. Optionally filter by wing. Returns {hallways, total, count, offset, limit}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "wing": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0 }
+                    "wing": { "type": "string", "description": "Filter hallways by wing" },
+                    "limit": { "type": "integer", "description": "Page size (default 100, max 500)", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "description": "Offset for pagination (default 0)", "minimum": 0 }
                 }
             }
         },
@@ -983,20 +983,20 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         },
         {
             "name": "mempalace_mine",
-            "description": "Mine a directory into the palace — the MCP equivalent of `mempalace mine`. Runs synchronously and returns the miner's summary as `output`.",
+            "description": "Mine a directory into the palace — the MCP equivalent of `mempalace mine`. mode='convos' also accepts a single conversation file. mode='projects' (default) ingests code/docs; mode='convos' ingests chat transcripts; mode='extract' ingests office documents (PDF/DOCX/RTF, requires the mempalace[extract] extra). Runs synchronously and returns the miner's summary as `output`. The palace write lock is automatic; a concurrent mine returns a structured already-running error. Orphan cleanup is separate — use mempalace_sync.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "source": { "type": "string", "description": "Directory to mine, or one conversation file with mode='convos'." },
-                    "mode": { "type": "string", "enum": ["projects", "convos", "extract"], "default": "projects" },
-                    "wing": { "type": "string" },
-                    "agent": { "type": "string", "default": "mempalace" },
-                    "limit": { "type": "integer", "default": 0 },
-                    "dry_run": { "type": "boolean", "default": false },
-                    "extract": { "type": "string", "enum": ["exchange", "general"], "default": "exchange" },
-                    "include_ignored": { "type": "array", "items": { "type": "string" } },
-                    "include_subagents": { "type": "boolean", "default": false },
-                    "keep_wing": { "type": "boolean", "default": false }
+                    "mode": { "type": "string", "enum": ["projects", "convos", "extract"], "description": "Ingest mode: projects (code/docs, default), convos (chat transcripts), extract (office docs)." },
+                    "wing": { "type": "string", "description": "Target wing (default: source directory name; a conversation file already filed in another wing stays there)." },
+                    "agent": { "type": "string", "description": "Recorded on every drawer (default: mempalace)." },
+                    "limit": { "type": "integer", "description": "Max files to process (0 = all). Default: 0." },
+                    "dry_run": { "type": "boolean", "description": "Report what would be filed without writing. Default: false." },
+                    "extract": { "type": "string", "enum": ["exchange", "general"], "description": "Convos extraction strategy: exchange (default) or general. Ignored by other modes." },
+                    "include_ignored": { "type": "array", "x-mempalace-strict": true, "items": { "type": "string" }, "description": "Project-relative paths to scan even if ignored, matching CLI --include-ignored. Projects mode only; default: []." },
+                    "include_subagents": { "type": "boolean", "x-mempalace-strict": true, "description": "Also mine Claude Code subagent transcripts (subagents/ dirs), matching CLI --include-subagents. Convos mode only; ignored by other modes. Default: false." },
+                    "keep_wing": { "type": "boolean", "x-mempalace-strict": true, "description": "Use wing only for conversation files not filed yet, matching CLI --keep-wing; files already in another wing are updated there. Convos mode only. Default: false." }
                 },
                 "required": ["source"]
             }
@@ -1007,20 +1007,20 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_dir": { "type": "string" },
-                    "wing": { "type": "string" },
-                    "apply": { "type": "boolean", "default": false }
+                    "project_dir": { "type": "string", "description": "Project root to scope the sync (optional; auto-detected from drawer metadata if omitted)" },
+                    "wing": { "type": "string", "description": "Limit to one wing (optional)" },
+                    "apply": { "type": "boolean", "description": "Actually delete drawers; default is dry-run preview" }
                 }
             }
         },
         {
             "name": "mempalace_hook_settings",
-            "description": "Get or set hook behavior. silent_save: True = save directly, False = legacy blocking. desktop_toast: True = show desktop notification.",
+            "description": "Get or set hook behavior. silent_save: True = save directly (no MCP clutter), False = legacy blocking. desktop_toast: True = show desktop notification. Call with no args to view.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "silent_save": { "type": "boolean" },
-                    "desktop_toast": { "type": "boolean" }
+                    "silent_save": { "type": "boolean", "description": "True = silent direct save, False = blocking MCP calls" },
+                    "desktop_toast": { "type": "boolean", "description": "True = show desktop toast via notify-send" }
                 }
             }
         },
@@ -2242,17 +2242,7 @@ impl McpServer {
         let hallway_id = args["hallway_id"]
             .as_str()
             .ok_or_else(|| anyhow!("hallway_id is required"))?;
-        let hallways = crate::hallways::load_hallways(&self.config);
-        let before = hallways.len();
-        let kept: Vec<_> = hallways
-            .into_iter()
-            .filter(|h| h.id != hallway_id)
-            .collect();
-        let deleted = kept.len() != before;
-        if deleted {
-            let path = self.config.config_dir.join("hallways.json");
-            crate::shared::save_json_file(&path, &json!({"schema_version": 1, "hallways": kept}))?;
-        }
+        let deleted = crate::hallways::delete_hallway(&self.config, hallway_id)?;
         Ok(json!({"deleted": deleted}))
     }
 
@@ -2299,59 +2289,84 @@ impl McpServer {
         let limit_raw = args["limit"].as_u64().unwrap_or(0) as usize;
         let limit = (limit_raw > 0).then_some(limit_raw);
         let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-        let storage = crate::storage::Storage::open_for_config(&self.config)?;
         let src = source_path.to_string_lossy().to_string();
+        let mode_owned = mode.to_string();
+        let extract_general = args["extract"].as_str().unwrap_or("exchange") == "general";
+        let include_subagents = args["include_subagents"].as_bool().unwrap_or(false);
+        let include_ignored_projects = !include_ignored.is_empty();
+        let config = self.config.clone();
 
-        let mined = match mode {
-            "convos" => {
-                let extract_mode = if args["extract"].as_str().unwrap_or("exchange") == "general" {
-                    crate::extractor::ExtractionMode::General
-                } else {
-                    crate::extractor::ExtractionMode::Exchange
-                };
-                let options = crate::convo_miner::ConvoMineOptions {
-                    wing_override: wing,
-                    agent: Some(agent),
-                    extract_mode,
-                    include_subagents: args["include_subagents"].as_bool().unwrap_or(false),
-                    limit,
-                    dry_run,
-                    ..Default::default()
-                };
-                crate::convo_miner::mine_convos_with_options(&src, &storage, &self.config, options)
-                    .await
-                    .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
-            }
-            "extract" => {
-                // Rust's project miner already contains the local office-format
-                // extraction path used by the CLI; there is no separate optional
-                // Python dependency stack to invoke.
-                let options = crate::miner::ProjectMineOptions {
-                    wing_override: wing,
-                    agent: Some(agent),
-                    limit,
-                    dry_run,
-                    extract_office_formats: true,
-                    ..Default::default()
-                };
-                crate::miner::mine_project_with_options(&src, &storage, &self.config, options)
-                    .await
-                    .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
-            }
-            _ => {
-                let options = crate::miner::ProjectMineOptions {
-                    wing_override: wing,
-                    agent: Some(agent),
-                    limit,
-                    dry_run,
-                    include_ignored: !include_ignored.is_empty(),
-                    ..Default::default()
-                };
-                crate::miner::mine_project_with_options(&src, &storage, &self.config, options)
-                    .await
-                    .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
-            }
-        };
+        // The miners take `&Storage`, and `Storage` is not `Sync`, so their
+        // futures are not `Send` and cannot be awaited inside the rmcp server
+        // handler directly. Run the whole mine on a blocking thread with its
+        // own current-thread runtime; only Send inputs/outputs cross threads.
+        let mined = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow!("mine runtime build failed: {e}"))?;
+            rt.block_on(async move {
+                let storage = crate::storage::Storage::open_for_config(&config)?;
+                match mode_owned.as_str() {
+                    "convos" => {
+                        let extract_mode = if extract_general {
+                            crate::extractor::ExtractionMode::General
+                        } else {
+                            crate::extractor::ExtractionMode::Exchange
+                        };
+                        let options = crate::convo_miner::ConvoMineOptions {
+                            wing_override: wing,
+                            agent: Some(agent),
+                            extract_mode,
+                            include_subagents,
+                            limit,
+                            dry_run,
+                            ..Default::default()
+                        };
+                        crate::convo_miner::mine_convos_with_options(
+                            &src, &storage, &config, options,
+                        )
+                        .await
+                        .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+                    }
+                    "extract" => {
+                        // Rust's project miner already contains the local office-format
+                        // extraction path used by the CLI; there is no separate optional
+                        // Python dependency stack to invoke.
+                        let options = crate::miner::ProjectMineOptions {
+                            wing_override: wing,
+                            agent: Some(agent),
+                            limit,
+                            dry_run,
+                            extract_office_formats: true,
+                            ..Default::default()
+                        };
+                        crate::miner::mine_project_with_options(&src, &storage, &config, options)
+                            .await
+                            .map(|report| {
+                                serde_json::to_value(report).unwrap_or_else(|_| json!({}))
+                            })
+                    }
+                    _ => {
+                        let options = crate::miner::ProjectMineOptions {
+                            wing_override: wing,
+                            agent: Some(agent),
+                            limit,
+                            dry_run,
+                            include_ignored: include_ignored_projects,
+                            ..Default::default()
+                        };
+                        crate::miner::mine_project_with_options(&src, &storage, &config, options)
+                            .await
+                            .map(|report| {
+                                serde_json::to_value(report).unwrap_or_else(|_| json!({}))
+                            })
+                    }
+                }
+            })
+        })
+        .await
+        .map_err(|e| anyhow!("mine task join failed: {e}"))?;
 
         match mined {
             Ok(output) => {
@@ -2360,7 +2375,28 @@ impl McpServer {
                     json!({"source": source, "mode": mode, "dry_run": dry_run}),
                 )
                 .await;
-                Ok(json!({"success": true, "mode": mode, "dry_run": dry_run, "output": output}))
+                let output_text = if let Some(text) = output.as_str() {
+                    text.to_string()
+                } else {
+                    format!(
+                        "Mine summary ({mode}): files_scanned={} files_processed={} drawers_filed={} dry_run={}",
+                        output["files_scanned"].as_u64().unwrap_or(0),
+                        output["files_processed"].as_u64().unwrap_or(0),
+                        output["drawers_filed"].as_u64().unwrap_or(0),
+                        output["dry_run"].as_bool().unwrap_or(dry_run),
+                    )
+                };
+                let output_truncated = output_text.len() > 4000;
+                let output_text = if output_truncated {
+                    output_text[output_text.len() - 4000..].to_string()
+                } else {
+                    output_text
+                };
+                let mut payload = json!({"success": true, "mode": mode, "dry_run": dry_run, "output": output_text});
+                if output_truncated {
+                    payload["output_truncated"] = json!(true);
+                }
+                Ok(payload)
             }
             Err(e) => Ok(
                 json!({"success": false, "error": format!("mine failed: {e}"), "error_class": "Error"}),
@@ -2393,9 +2429,41 @@ impl McpServer {
                     )
                     .await;
                 }
+                let missing = report
+                    .orphans
+                    .iter()
+                    .filter(|entry| entry.reason == crate::sync::OrphanReason::MissingFile)
+                    .count();
+                let gitignored = report
+                    .orphans
+                    .iter()
+                    .filter(|entry| entry.reason == crate::sync::OrphanReason::GitIgnored)
+                    .count();
+                let mut by_source = std::collections::BTreeMap::<String, usize>::new();
+                for entry in &report.orphans {
+                    *by_source.entry(entry.source_file.clone()).or_insert(0) += 1;
+                }
+                let orphan_count = report.orphans.len();
+                let scanned = report.scanned;
+                let deleted = report.deleted;
                 let mut value = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("success".to_string(), json!(true));
+                    obj.insert(
+                        "kept".to_string(),
+                        json!(report.scanned.saturating_sub(orphan_count)),
+                    );
+                    obj.insert("gitignored".to_string(), json!(gitignored));
+                    obj.insert("missing".to_string(), json!(missing));
+                    obj.insert("unresolved".to_string(), json!(0));
+                    obj.insert("no_source".to_string(), json!(0));
+                    obj.insert("out_of_scope".to_string(), json!(0));
+                    obj.insert("preserved".to_string(), json!(0));
+                    obj.insert("removed_drawers".to_string(), json!(deleted));
+                    obj.insert("removed_closets".to_string(), json!(0));
+                    obj.insert("by_source".to_string(), json!(by_source));
+                    obj.insert("unresolved_by_source".to_string(), json!({}));
+                    obj.insert("preserved_by_source".to_string(), json!({}));
                 }
                 Ok(value)
             }
@@ -2459,17 +2527,28 @@ impl McpServer {
                 "timestamp": null,
             }));
         };
-        let data: Value =
-            serde_json::from_str(&fs::read_to_string(&path)?).unwrap_or_else(|_| json!({}));
+        let text = fs::read_to_string(&path)?;
+        let data: Value = match serde_json::from_str(&text) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                return Ok(json!({
+                    "status": "error",
+                    "message": "✦ Journal entry filed in the palace",
+                    "count": 0,
+                    "timestamp": null,
+                }));
+            }
+        };
         let _ = fs::remove_file(&path);
         let count = data["msgs"]
             .as_u64()
             .or_else(|| data["count"].as_u64())
             .unwrap_or(0);
-        let timestamp = data["timestamp"].clone();
+        let timestamp = data["ts"].clone();
         Ok(json!({
             "status": "ok",
-            "message": format!("{count} memories filed away"),
+            "message": format!("✦ {count} messages tucked into drawers"),
             "count": count,
             "timestamp": timestamp,
         }))

@@ -42,6 +42,8 @@ pub struct SweepDirectoryReport {
     pub drawers_already_present: usize,
     pub drawers_upserted: usize,
     pub drawers_skipped: usize,
+    pub per_file: Vec<serde_json::Value>,
+    pub failures: Vec<serde_json::Value>,
 }
 
 pub fn flatten_content(content: &Value) -> String {
@@ -208,7 +210,19 @@ pub fn sweep_file(
     let source = source_label
         .map(str::to_string)
         .unwrap_or_else(|| jsonl_path.to_string_lossy().to_string());
-    let records = parse_claude_jsonl(jsonl_path)?;
+    let parsed_records = parse_claude_jsonl(jsonl_path)?;
+    // Rewritten transcripts can contain one message UUID more than once. Keep
+    // the final occurrence, matching upstream batch dedup semantics.
+    let mut last_position: HashMap<(String, String), usize> = HashMap::new();
+    for (idx, record) in parsed_records.iter().enumerate() {
+        last_position.insert((record.session_id.clone(), record.uuid.clone()), idx);
+    }
+    let mut positions = last_position.into_values().collect::<Vec<_>>();
+    positions.sort_unstable();
+    let records = positions
+        .into_iter()
+        .map(|idx| parsed_records[idx].clone())
+        .collect::<Vec<_>>();
     let mut cursors: HashMap<String, Option<String>> = HashMap::new();
     let mut report = SweepReport::default();
 
@@ -286,9 +300,19 @@ pub fn sweep_directory(dir_path: &Path, config: &MempalaceConfig) -> Result<Swee
                 report.drawers_already_present += one.drawers_already_present;
                 report.drawers_upserted += one.drawers_upserted;
                 report.drawers_skipped += one.drawers_skipped;
+                report.per_file.push(serde_json::json!({
+                    "file": file.to_string_lossy(),
+                    "added": one.drawers_added,
+                    "already_present": one.drawers_already_present,
+                    "skipped": one.drawers_skipped,
+                }));
             }
             Err(e) => {
                 eprintln!("sweep: {}: {e}", file.display());
+                report.failures.push(serde_json::json!({
+                    "file": file.to_string_lossy(),
+                    "error": e.to_string(),
+                }));
             }
         }
     }
