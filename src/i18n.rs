@@ -40,6 +40,16 @@ pub enum Locale {
     Ru,
     /// Belarusian
     Be,
+    /// Hindi
+    Hi,
+    /// Indonesian
+    Id,
+    /// Italian
+    It,
+    /// Korean
+    Ko,
+    /// Traditional Chinese
+    ZhTw,
 }
 
 impl Locale {
@@ -55,6 +65,11 @@ impl Locale {
             Locale::Ja => "ja",
             Locale::Ru => "ru",
             Locale::Be => "be",
+            Locale::Hi => "hi",
+            Locale::Id => "id",
+            Locale::It => "it",
+            Locale::Ko => "ko",
+            Locale::ZhTw => "zh-TW",
         }
     }
 
@@ -67,13 +82,17 @@ impl Locale {
         if code.is_empty() {
             return None;
         }
-        // Extract the primary language subtag, ignoring the region/script.
-        let normalized = code
-            .split_once(&['-', '_'][..])
-            .map(|(s, _)| s)
-            .unwrap_or(code);
-        let normalized = normalized.to_ascii_lowercase();
+        // BCP 47 tags are case-insensitive. Check region-aware codes before
+        // falling back to the primary language subtag.
+        let normalized = code.replace('_', "-").to_ascii_lowercase();
         match normalized.as_str() {
+            "zh-tw" | "zh-hant" => return Some(Locale::ZhTw),
+            "zh-cn" | "zh-hans" => return Some(Locale::ZhCn),
+            "pt-br" => return Some(Locale::PtBr),
+            _ => {}
+        }
+        let primary = normalized.split('-').next().unwrap_or(normalized.as_str());
+        match primary {
             "en" => Some(Locale::En),
             "es" => Some(Locale::Es),
             "fr" => Some(Locale::Fr),
@@ -83,6 +102,10 @@ impl Locale {
             "ja" => Some(Locale::Ja),
             "ru" => Some(Locale::Ru),
             "be" => Some(Locale::Be),
+            "hi" => Some(Locale::Hi),
+            "id" => Some(Locale::Id),
+            "it" => Some(Locale::It),
+            "ko" => Some(Locale::Ko),
             _ => None,
         }
     }
@@ -116,11 +139,16 @@ lazy_static! {
         map.insert(Locale::Ja, build_ja());
         map.insert(Locale::Ru, build_ru());
         map.insert(Locale::Be, build_be());
+        map.insert(Locale::Hi, build_hi());
+        map.insert(Locale::Id, build_id());
+        map.insert(Locale::It, build_it());
+        map.insert(Locale::Ko, build_ko());
+        map.insert(Locale::ZhTw, build_zh_tw());
         map
     };
 }
 
-fn build_en() -> TranslationSet {
+fn build_en_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Welcome to MemPalace!");
     map.insert("greeting_named", "Welcome to MemPalace, {name}!");
@@ -226,7 +254,7 @@ fn build_en() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_es() -> TranslationSet {
+fn build_es_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Bienvenido a MemPalace!");
     map.insert("greeting_named", "Bienvenido a MemPalace, {name}!");
@@ -316,7 +344,7 @@ fn build_es() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_fr() -> TranslationSet {
+fn build_fr_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Bienvenue sur MemPalace!");
     map.insert("greeting_named", "Bienvenue sur MemPalace, {name}!");
@@ -359,7 +387,7 @@ fn build_fr() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_de() -> TranslationSet {
+fn build_de_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Willkommen bei MemPalace!");
     map.insert("greeting_named", "Willkommen bei MemPalace, {name}!");
@@ -402,7 +430,7 @@ fn build_de() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_pt_br() -> TranslationSet {
+fn build_pt_br_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Bem-vindo ao MemPalace!");
     map.insert("greeting_named", "Bem-vindo ao MemPalace, {name}!");
@@ -418,7 +446,7 @@ fn build_pt_br() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_zh_cn() -> TranslationSet {
+fn build_zh_cn_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "欢迎使用 MemPalace!");
     map.insert("greeting_named", "{name}，欢迎使用 MemPalace!");
@@ -434,7 +462,7 @@ fn build_zh_cn() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_ja() -> TranslationSet {
+fn build_ja_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "MemPalace へようこそ!");
     map.insert("greeting_named", "{name} さん、MemPalace へようこそ!");
@@ -450,7 +478,7 @@ fn build_ja() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_ru() -> TranslationSet {
+fn build_ru_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Добро пожаловать в MemPalace!");
     map.insert("greeting_named", "Добро пожаловать в MemPalace, {name}!");
@@ -466,7 +494,7 @@ fn build_ru() -> TranslationSet {
     TranslationSet { map }
 }
 
-fn build_be() -> TranslationSet {
+fn build_be_extras() -> TranslationSet {
     let mut map = HashMap::new();
     map.insert("greeting", "Сардэчна запрашаем у MemPalace!");
     map.insert("greeting_named", "Сардэчна запрашаем у MemPalace, {name}!");
@@ -482,28 +510,120 @@ fn build_be() -> TranslationSet {
     TranslationSet { map }
 }
 
+fn static_string(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+fn build_asset_locale(json: &'static str) -> TranslationSet {
+    let value: serde_json::Value =
+        serde_json::from_str(json).expect("locale asset must be valid JSON");
+    let mut map = HashMap::new();
+    for section in ["terms", "cli", "aaak"] {
+        if let Some(entries) = value.get(section).and_then(serde_json::Value::as_object) {
+            for (key, text) in entries {
+                if let Some(text) = text.as_str() {
+                    map.insert(
+                        static_string(format!("{section}.{key}")),
+                        static_string(text.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    TranslationSet { map }
+}
+
+fn merge_asset_locale(json: &'static str, extras: TranslationSet) -> TranslationSet {
+    let mut merged = build_asset_locale(json);
+    for (key, value) in extras.map {
+        merged.map.entry(key).or_insert(value);
+    }
+    merged
+}
+
+fn build_en() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/en.json"), build_en_extras())
+}
+
+fn build_es() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/es.json"), build_es_extras())
+}
+
+fn build_fr() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/fr.json"), build_fr_extras())
+}
+
+fn build_de() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/de.json"), build_de_extras())
+}
+
+fn build_pt_br() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/pt-br.json"), build_pt_br_extras())
+}
+
+fn build_zh_cn() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/zh-CN.json"), build_zh_cn_extras())
+}
+
+fn build_ja() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/ja.json"), build_ja_extras())
+}
+
+fn build_ru() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/ru.json"), build_ru_extras())
+}
+
+fn build_be() -> TranslationSet {
+    merge_asset_locale(include_str!("i18n/be.json"), build_be_extras())
+}
+
+fn build_hi() -> TranslationSet {
+    build_asset_locale(include_str!("i18n/hi.json"))
+}
+
+fn build_id() -> TranslationSet {
+    build_asset_locale(include_str!("i18n/id.json"))
+}
+
+fn build_it() -> TranslationSet {
+    build_asset_locale(include_str!("i18n/it.json"))
+}
+
+fn build_ko() -> TranslationSet {
+    build_asset_locale(include_str!("i18n/ko.json"))
+}
+
+fn build_zh_tw() -> TranslationSet {
+    build_asset_locale(include_str!("i18n/zh-TW.json"))
+}
+
 thread_local! {
     // clippy FP (1.98): initializer is already const — expectation self-cleans when upstream fixes it
     #[expect(clippy::missing_const_for_thread_local)]
-    static CURRENT_LOCALE: std::cell::Cell<Locale> = const { std::cell::Cell::new(Locale::En) }
+    static CURRENT_LOCALE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) }
 }
 
 /// Set the current thread's active locale.
 pub fn set_locale(locale: Locale) {
-    CURRENT_LOCALE.with(|c| c.set(locale));
+    CURRENT_LOCALE.with(|c| c.set(Some(locale)));
 }
 
 /// Get the current thread's active locale.
+///
+/// When no locale has been selected explicitly, this resolves `MEMPALACE_LANG`
+/// and the standard locale environment variables on first use.
 pub fn current_locale() -> Locale {
-    CURRENT_LOCALE.with(|c| c.get())
+    CURRENT_LOCALE
+        .with(|c| c.get())
+        .unwrap_or_else(detect_locale)
 }
 
 /// Run a closure with a specific locale, restoring the previous locale afterwards.
 pub fn with_locale<R>(locale: Locale, f: impl FnOnce() -> R) -> R {
-    let previous = current_locale();
+    let previous = CURRENT_LOCALE.with(|c| c.get());
     set_locale(locale);
     let result = f();
-    set_locale(previous);
+    CURRENT_LOCALE.with(|c| c.set(previous));
     result
 }
 
@@ -710,7 +830,12 @@ mod tests {
         assert_eq!(Locale::from_code("ES"), Some(Locale::Es));
         assert_eq!(Locale::from_code("pt-BR"), Some(Locale::PtBr));
         assert_eq!(Locale::from_code("zh-CN"), Some(Locale::ZhCn));
-        assert_eq!(Locale::from_code("zh-TW"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_code("zh-TW"), Some(Locale::ZhTw));
+        assert_eq!(Locale::from_code("ZH-tW"), Some(Locale::ZhTw));
+        assert_eq!(Locale::from_code("hi"), Some(Locale::Hi));
+        assert_eq!(Locale::from_code("id"), Some(Locale::Id));
+        assert_eq!(Locale::from_code("it"), Some(Locale::It));
+        assert_eq!(Locale::from_code("ko"), Some(Locale::Ko));
         assert_eq!(Locale::from_code("ja"), Some(Locale::Ja));
         assert_eq!(Locale::from_code("ru"), Some(Locale::Ru));
         assert_eq!(Locale::from_code("be"), Some(Locale::Be));
@@ -798,7 +923,7 @@ mod tests {
         assert_eq!(en.t("cli.search_results"), "Found {count} results:");
         assert_eq!(
             es.t("cli.search_results"),
-            "Se encontraron {count} resultados:"
+            "{count} resultados encontrados:"
         );
     }
 
@@ -806,7 +931,10 @@ mod tests {
     fn translation_fallback() {
         let de = I18n::new(Locale::De);
         // Missing in German -> falls back to English.
-        assert_eq!(de.t("terms.palace"), "palace");
+        assert_eq!(
+            de.t("help.init"),
+            "Instructions for init: Detect rooms from a directory and propose a palace structure."
+        );
         // Unknown key -> returns key itself.
         assert_eq!(de.t("unknown.key"), "unknown.key");
     }
@@ -892,6 +1020,16 @@ mod tests {
 
     #[test]
     fn global_locale_functions() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        for var in [
+            "MEMPALACE_LANG",
+            "LANGUAGE",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "LANG",
+        ] {
+            std::env::remove_var(var);
+        }
         with_locale(Locale::En, || {
             assert_eq!(current_locale(), Locale::En);
             assert_eq!(t("terms.wing"), "wing");
