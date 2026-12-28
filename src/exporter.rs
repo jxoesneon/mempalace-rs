@@ -15,6 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{TimeZone, Utc};
 use csv::WriterBuilder;
 use regex::Regex;
+use rusqlite::{Connection, OpenFlags};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,10 +109,20 @@ pub fn export_memories(
     wing: Option<&str>,
     room: Option<&str>,
 ) -> Result<String> {
+    export_memories_from_conn(&storage.db, format, wing, room)
+}
+
+/// Export matching memories from a SQLite connection without requiring an embedder.
+pub fn export_memories_from_conn(
+    conn: &Connection,
+    format: ExportFormat,
+    wing: Option<&str>,
+    room: Option<&str>,
+) -> Result<String> {
     match format {
-        ExportFormat::Json => export_json(storage, wing, room),
-        ExportFormat::Csv => export_csv(storage, wing, room),
-        ExportFormat::Markdown => export_markdown_string(storage, wing, room),
+        ExportFormat::Json => export_json(conn, wing, room),
+        ExportFormat::Csv => export_csv(conn, wing, room),
+        ExportFormat::Markdown => export_markdown_string(conn, wing, room),
     }
 }
 
@@ -129,17 +140,65 @@ pub fn export_to_file(
     wing: Option<&str>,
     room: Option<&str>,
 ) -> Result<ExportStats> {
+    export_to_file_from_conn(&storage.db, output_path.as_ref(), format, wing, room)
+}
+
+/// Export matching memories directly from a SQLite database file opened read-only.
+///
+/// Avoids initializing the ONNX embedder or mutating the database.
+pub fn export_from_sqlite(
+    db_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    format: ExportFormat,
+    wing: Option<&str>,
+    room: Option<&str>,
+) -> Result<ExportStats> {
+    let db_path = db_path.as_ref();
+    if !db_path.exists() {
+        return Err(anyhow!(
+            "No vector database found at {} (run `mempalace mine` first)",
+            db_path.display()
+        ));
+    }
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Failed to open {} read-only", db_path.display()))?;
+    export_to_file_from_conn(&conn, output_path.as_ref(), format, wing, room)
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(anyhow!(
+                "Refusing to write through symlink: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn export_to_file_from_conn(
+    conn: &Connection,
+    output_path: &Path,
+    format: ExportFormat,
+    wing: Option<&str>,
+    room: Option<&str>,
+) -> Result<ExportStats> {
     match format {
         ExportFormat::Json | ExportFormat::Csv => {
-            let data = export_memories(storage, format, wing, room)?;
-            let path = output_path.as_ref();
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            ensure_not_symlink(output_path)?;
+            let data = export_memories_from_conn(conn, format, wing, room)?;
+            let parent = output_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             fs::create_dir_all(parent)?;
-            fs::write(path, data).with_context(|| format!("Failed to write {path:?}"))?;
-            let records = fetch_records(storage, wing, room, DEFAULT_BATCH_SIZE)?;
+            fs::write(output_path, data)
+                .with_context(|| format!("Failed to write {output_path:?}"))?;
+            let records = fetch_records(conn, wing, room, DEFAULT_BATCH_SIZE)?;
             Ok(stats_from_records(&records))
         }
-        ExportFormat::Markdown => export_markdown_tree(storage, output_path.as_ref(), wing, room),
+        ExportFormat::Markdown => export_markdown_tree(conn, output_path, wing, room),
     }
 }
 
@@ -203,7 +262,7 @@ fn build_filter_sql(
 
 /// Fetch all matching records in batches.
 fn fetch_records(
-    storage: &VectorStorage,
+    conn: &Connection,
     wing: Option<&str>,
     room: Option<&str>,
     batch_size: usize,
@@ -211,7 +270,7 @@ fn fetch_records(
     let (sql, params) = build_filter_sql(wing, room);
     let params_ref: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
-    let mut stmt = storage.db.prepare(&sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_ref.as_slice(), ExportedMemory::from_row)?;
 
     let mut records = Vec::new();
@@ -241,13 +300,13 @@ fn stats_from_records(records: &[ExportedMemory]) -> ExportStats {
     }
 }
 
-fn export_json(storage: &VectorStorage, wing: Option<&str>, room: Option<&str>) -> Result<String> {
-    let records = fetch_records(storage, wing, room, DEFAULT_BATCH_SIZE)?;
+fn export_json(conn: &Connection, wing: Option<&str>, room: Option<&str>) -> Result<String> {
+    let records = fetch_records(conn, wing, room, DEFAULT_BATCH_SIZE)?;
     serde_json::to_string_pretty(&records).context("Failed to serialize JSON")
 }
 
-fn export_csv(storage: &VectorStorage, wing: Option<&str>, room: Option<&str>) -> Result<String> {
-    let records = fetch_records(storage, wing, room, DEFAULT_BATCH_SIZE)?;
+fn export_csv(conn: &Connection, wing: Option<&str>, room: Option<&str>) -> Result<String> {
+    let records = fetch_records(conn, wing, room, DEFAULT_BATCH_SIZE)?;
     let mut writer = WriterBuilder::new().from_writer(Vec::new());
     for record in &records {
         writer
@@ -262,11 +321,11 @@ fn export_csv(storage: &VectorStorage, wing: Option<&str>, room: Option<&str>) -
 
 /// Render a single markdown document with all matching memories grouped by wing/room.
 fn export_markdown_string(
-    storage: &VectorStorage,
+    conn: &Connection,
     wing: Option<&str>,
     room: Option<&str>,
 ) -> Result<String> {
-    let records = fetch_records(storage, wing, room, DEFAULT_BATCH_SIZE)?;
+    let records = fetch_records(conn, wing, room, DEFAULT_BATCH_SIZE)?;
     if records.is_empty() {
         return Ok("# Palace Export\n\nNo memories found.\n".to_string());
     }
@@ -327,15 +386,17 @@ fn export_markdown_string(
 
 /// Write a browsable markdown tree like the upstream Python exporter.
 fn export_markdown_tree(
-    storage: &VectorStorage,
+    conn: &Connection,
     output_dir: &Path,
     wing: Option<&str>,
     room: Option<&str>,
 ) -> Result<ExportStats> {
-    let records = fetch_records(storage, wing, room, DEFAULT_BATCH_SIZE)?;
+    ensure_not_symlink(output_dir)?;
+    let records = fetch_records(conn, wing, room, DEFAULT_BATCH_SIZE)?;
     if records.is_empty() {
         fs::create_dir_all(output_dir)?;
         let index_path = output_dir.join("index.md");
+        ensure_not_symlink(&index_path)?;
         fs::write(
             &index_path,
             "# Palace Export\n\nPalace is empty — nothing to export.\n",
@@ -370,6 +431,7 @@ fn export_markdown_tree(
     for (wing_name, rooms) in &grouped {
         let safe_wing = safe_path_component(wing_name);
         let wing_dir = output_dir.join(&safe_wing);
+        ensure_not_symlink(&wing_dir)?;
         fs::create_dir_all(&wing_dir)?;
 
         stats.rooms += rooms.len();
@@ -383,6 +445,7 @@ fn export_markdown_tree(
         for (room_name, drawers) in rooms {
             let safe_room = safe_path_component(room_name);
             let room_path = wing_dir.join(format!("{safe_room}.md"));
+            ensure_not_symlink(&room_path)?;
             let mut file = fs::File::create(&room_path)
                 .with_context(|| format!("Failed to create {room_path:?}"))?;
             writeln!(file, "# {wing_name} / {room_name}\n")?;
@@ -405,6 +468,7 @@ fn export_markdown_tree(
 
     index_lines.push(String::new());
     let index_path = output_dir.join("index.md");
+    ensure_not_symlink(&index_path)?;
     fs::write(&index_path, index_lines.join("\n"))
         .with_context(|| format!("Failed to write {index_path:?}"))?;
 
@@ -768,5 +832,47 @@ mod tests {
         let wing_dir = out_dir.path().join("wing_bad");
         assert!(wing_dir.exists());
         assert!(wing_dir.join("room_evil.md").exists());
+    }
+
+    #[test]
+    fn test_export_from_sqlite_read_only_and_missing() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        let out_dir = tempdir().unwrap();
+        assert!(
+            export_from_sqlite(&missing, out_dir.path(), ExportFormat::Markdown, None, None)
+                .is_err()
+        );
+
+        let db_path = dir.path().join("vectors.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text_content TEXT NOT NULL,
+                wing TEXT NOT NULL,
+                room TEXT NOT NULL,
+                source_file TEXT,
+                source_mtime REAL,
+                valid_from INTEGER NOT NULL,
+                valid_to INTEGER,
+                last_accessed INTEGER DEFAULT 0,
+                access_count INTEGER DEFAULT 0,
+                importance_score REAL DEFAULT 5.0
+            );
+            INSERT INTO memories (text_content, wing, room, source_file, valid_from)
+            VALUES ('hello export', 'alpha', 'notes', 'a.md', 1700000000);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let stats =
+            export_from_sqlite(&db_path, out_dir.path(), ExportFormat::Markdown, None, None)
+                .unwrap();
+        assert_eq!(stats.drawers, 1);
+        assert_eq!(stats.wings, 1);
+        assert_eq!(stats.rooms, 1);
+        let md = fs::read_to_string(out_dir.path().join("alpha").join("notes.md")).unwrap();
+        assert!(md.contains("hello export"));
     }
 }

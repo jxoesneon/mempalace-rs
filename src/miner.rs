@@ -233,6 +233,20 @@ pub fn detect_hall(content: &str, config: &MempalaceConfig) -> String {
 }
 
 pub fn get_mineable_files(project_path: &Path, no_gitignore: bool) -> Vec<std::path::PathBuf> {
+    get_mineable_files_with_options(project_path, no_gitignore, false, false)
+}
+
+/// Discover mineable project files with explicit controls for `.gitignore`,
+/// ignored/hidden directories, and office document formats via `format_miner`.
+///
+/// Canonical root boundary enforcement always applies so symlinks escaping
+/// `project_path` are never returned.
+pub fn get_mineable_files_with_options(
+    project_path: &Path,
+    no_gitignore: bool,
+    include_ignored: bool,
+    include_office_formats: bool,
+) -> Vec<std::path::PathBuf> {
     use ignore::WalkBuilder;
     let mut files = Vec::new();
 
@@ -241,17 +255,32 @@ pub fn get_mineable_files(project_path: &Path, no_gitignore: bool) -> Vec<std::p
         Err(_) => return files,
     };
 
-    let mut builder = WalkBuilder::new(project_path);
-    builder.follow_links(false);
-    if no_gitignore {
-        builder.ignore(false).git_ignore(false).git_exclude(false);
+    let office_exts: Vec<&'static str> = if include_office_formats {
+        crate::format_miner::supported_formats()
+    } else {
+        Vec::new()
+    };
+
+    let mut builder = WalkBuilder::new(&canonical_root);
+    builder.follow_links(false).require_git(false);
+    if no_gitignore || include_ignored {
+        builder
+            .ignore(false)
+            .git_ignore(false)
+            .git_exclude(false)
+            .git_global(false);
+    }
+    if include_ignored {
+        builder.hidden(false);
     }
 
     for entry in builder.build().flatten() {
         let path = entry.path();
+        if path == canonical_root {
+            continue;
+        }
         // Boundary check: only process entries whose canonical path can be
         // resolved and proven to stay under the canonical project root.
-        // If canonicalization fails (broken symlink, permissions, race), skip.
         let canonical = match path.canonicalize() {
             Ok(c) => c,
             Err(_) => continue,
@@ -259,14 +288,31 @@ pub fn get_mineable_files(project_path: &Path, no_gitignore: bool) -> Vec<std::p
         if !canonical.starts_with(&canonical_root) {
             continue;
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if SKIP_DIRS.contains(&name.as_ref()) {
+
+        let rel = canonical
+            .strip_prefix(&canonical_root)
+            .unwrap_or(&canonical);
+        let skip_component = rel.components().any(|comp| {
+            let name = comp.as_os_str().to_string_lossy();
+            if name == ".git" || name == ".mempalace" {
+                return true;
+            }
+            !include_ignored && SKIP_DIRS.contains(&name.as_ref())
+        });
+        if skip_component {
             continue;
         }
+
         if path.is_file() {
-            let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let extension = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
             let ext_with_dot = format!(".{}", extension);
-            if READABLE_EXTENSIONS.contains(&ext_with_dot.as_str()) {
+            let is_readable = READABLE_EXTENSIONS.contains(&ext_with_dot.as_str());
+            let is_office = include_office_formats && office_exts.contains(&ext_with_dot.as_str());
+            if is_readable || is_office {
                 let filename = path.file_name().unwrap_or_default().to_string_lossy();
                 if filename != "mempalace.yaml"
                     && filename != "mempalace.json"
@@ -277,6 +323,7 @@ pub fn get_mineable_files(project_path: &Path, no_gitignore: bool) -> Vec<std::p
             }
         }
     }
+    files.sort();
     files
 }
 
@@ -344,12 +391,68 @@ pub fn process_project_file(
     config: &MempalaceConfig,
     project_path: &Path,
 ) -> Option<ProjectFileResult> {
-    let chunks = chunk_text(content);
-    if chunks.is_empty() {
+    let opts = ProjectMineOptions::default();
+    process_project_file_with_options(
+        content,
+        wing_name,
+        source_file,
+        path,
+        config,
+        project_path,
+        &opts,
+    )
+}
+
+/// Chunk, detect room, apply chunk limits, and attach provenance metadata for
+/// one project file using [`ProjectMineOptions`].
+pub fn process_project_file_with_options(
+    content: &str,
+    wing_name: &str,
+    source_file: &str,
+    path: &Path,
+    config: &MempalaceConfig,
+    project_path: &Path,
+    options: &ProjectMineOptions,
+) -> Option<ProjectFileResult> {
+    let (default_size, default_overlap) = config.validate_chunk_config();
+    let chunk_size = options.chunk_size.unwrap_or(default_size);
+    let chunk_overlap = options.chunk_overlap.unwrap_or(default_overlap);
+    let min_chunk_size = options.min_chunk_size.unwrap_or(MIN_CHUNK_SIZE);
+
+    let mut chunk_metas =
+        chunk_text_with_config(content, chunk_size, chunk_overlap, min_chunk_size).ok()?;
+    if chunk_metas.is_empty() {
         return None;
     }
+
+    let truncated = if let Some(cap) = options.max_chunks_per_file {
+        let was_truncated = chunk_metas.len() > cap;
+        chunk_metas.truncate(cap);
+        was_truncated
+    } else {
+        false
+    };
+    if chunk_metas.is_empty() {
+        return None;
+    }
+
+    let chunks: Vec<String> = chunk_metas.iter().map(|c| c.content.clone()).collect();
     let room = detect_room(path, content, config, project_path);
-    let (ids, documents, metadatas) = prepare_documents(chunks, wing_name, &room, source_file);
+    let (ids, documents, mut metadatas) = prepare_documents(chunks, wing_name, &room, source_file);
+
+    for (meta, cm) in metadatas.iter_mut().zip(chunk_metas.iter()) {
+        meta.insert("line_start".to_string(), json!(cm.line_start));
+        meta.insert("line_end".to_string(), json!(cm.line_end));
+        meta.insert("ingest_mode".to_string(), json!("projects"));
+        if truncated {
+            meta.insert("truncated".to_string(), json!(true));
+        }
+        if let Some(agent_name) = &options.agent {
+            meta.insert("author".to_string(), json!(agent_name));
+            meta.insert("added_by".to_string(), json!(agent_name));
+        }
+    }
+
     Some((room, ids, documents, metadatas))
 }
 
@@ -362,12 +465,106 @@ pub struct MineOptions {
     pub dry_run: bool,
 }
 
+/// Extended project mining options covering ignore overrides, write-routing,
+/// corpus origin redetection, project scanning, chunk caps, and office formats.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProjectMineOptions {
+    pub wing_override: Option<String>,
+    pub no_gitignore: bool,
+    pub include_ignored: bool,
+    pub agent: Option<String>,
+    pub limit: Option<usize>,
+    pub dry_run: bool,
+    pub max_chunks_per_file: Option<usize>,
+    pub chunk_size: Option<usize>,
+    pub chunk_overlap: Option<usize>,
+    pub min_chunk_size: Option<usize>,
+    pub redetect_origin: bool,
+    pub use_project_scanner: bool,
+    pub write_routing_policy: Option<crate::write_routing::WriteRoutingPolicy>,
+    pub daemon_available: bool,
+    pub daemon_can_start: bool,
+    pub extract_office_formats: bool,
+}
+
+impl Default for ProjectMineOptions {
+    fn default() -> Self {
+        Self {
+            wing_override: None,
+            no_gitignore: false,
+            include_ignored: false,
+            agent: None,
+            limit: None,
+            dry_run: false,
+            max_chunks_per_file: None,
+            chunk_size: None,
+            chunk_overlap: None,
+            min_chunk_size: None,
+            redetect_origin: false,
+            use_project_scanner: true,
+            write_routing_policy: None,
+            daemon_available: false,
+            daemon_can_start: false,
+            extract_office_formats: false,
+        }
+    }
+}
+
+impl From<MineOptions> for ProjectMineOptions {
+    fn from(opts: MineOptions) -> Self {
+        Self {
+            wing_override: opts.wing_override,
+            no_gitignore: opts.no_gitignore,
+            agent: opts.agent,
+            limit: opts.limit,
+            dry_run: opts.dry_run,
+            ..Self::default()
+        }
+    }
+}
+
+/// Summary report returned by [`mine_project_with_options`].
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ProjectMineReport {
+    pub wing: String,
+    pub files_scanned: usize,
+    pub files_processed: usize,
+    pub files_skipped_mtime: usize,
+    pub files_truncated_by_chunk_limit: usize,
+    pub drawers_filed: usize,
+    pub project_info: Option<crate::project_scanner::ProjectInfo>,
+    pub detected_origin: Option<crate::corpus_origin::OriginResult>,
+    pub routing_decision: Option<crate::write_routing::WriteRoutingDecision>,
+    pub dry_run: bool,
+}
+
 pub async fn mine_project(
     dir: &str,
     storage: &Storage,
     config: &MempalaceConfig,
     options: MineOptions,
 ) -> Result<()> {
+    mine_project_with_options(dir, storage, config, options.into())
+        .await
+        .map(|_| ())
+}
+
+/// Full-featured project mining pipeline wiring `write_routing`,
+/// `project_scanner`, `corpus_origin`, `include_ignored`, chunk caps, and
+/// optional read-only `format_miner` office-document extraction.
+pub async fn mine_project_with_options(
+    dir: &str,
+    storage: &Storage,
+    config: &MempalaceConfig,
+    options: ProjectMineOptions,
+) -> Result<ProjectMineReport> {
+    let routing_decision = crate::write_routing::enforce_write_route(
+        options.write_routing_policy,
+        config.write_routing_policy,
+        options.daemon_available,
+        options.daemon_can_start,
+    )?;
+
     let project_path_raw = Path::new(dir);
     if !project_path_raw.exists() || !project_path_raw.is_dir() {
         return Err(anyhow!(
@@ -377,14 +574,39 @@ pub async fn mine_project(
     }
     let project_path = project_path_raw.canonicalize()?;
 
-    let files = get_mineable_files(&project_path, options.no_gitignore);
-    if files.is_empty() {
-        return Ok(());
-    }
+    let project_info = if options.use_project_scanner {
+        crate::project_scanner::scan_project(&project_path)
+            .ok()
+            .and_then(|res| res.projects.into_iter().next())
+    } else {
+        None
+    };
+
+    let files = get_mineable_files_with_options(
+        &project_path,
+        options.no_gitignore,
+        options.include_ignored,
+        options.extract_office_formats,
+    );
 
     let wing_name = options
         .wing_override
+        .clone()
         .unwrap_or_else(|| "general".to_string());
+
+    let mut report = ProjectMineReport {
+        wing: wing_name.clone(),
+        files_scanned: files.len(),
+        project_info,
+        routing_decision: Some(routing_decision),
+        dry_run: options.dry_run,
+        ..Default::default()
+    };
+
+    if files.is_empty() {
+        return Ok(report);
+    }
+
     tracing::info!(
         "Mining project files in: {:?} into wing: {}",
         project_path,
@@ -397,39 +619,54 @@ pub async fn mine_project(
         keywords: vec![],
     };
 
-    match storage.add_wing(&wing) {
-        Ok(_) => {}
-        Err(e) => {
-            if !e.to_string().contains("UNIQUE") {
-                return Err(e.into());
+    if !options.dry_run {
+        match storage.add_wing(&wing) {
+            Ok(_) => {}
+            Err(e) => {
+                if !e.to_string().contains("UNIQUE") {
+                    return Err(e.into());
+                }
             }
         }
     }
 
-    // Initialize VectorStorage
-    let mut vs = VectorStorage::new(
-        config.config_dir.join("vectors.db"),
-        config.config_dir.join("vectors.usearch"),
-    )?;
+    let mut vs = if options.dry_run {
+        None
+    } else {
+        Some(VectorStorage::open_for_config(config)?)
+    };
 
-    let mut processed_files = 0;
     const BATCH_SIZE: usize = 32;
+    const MAX_ORIGIN_SAMPLES: usize = 20;
+    const MAX_ORIGIN_SAMPLE_CHARS: usize = 4000;
 
     let mut batch_texts = Vec::new();
     let mut batch_wings = Vec::new();
     let mut batch_rooms = Vec::new();
     let mut batch_sources = Vec::new();
     let mut batch_mtimes = Vec::new();
+    let mut batch_flushes = 0usize;
+    let mut origin_samples = Vec::new();
+
+    let office_exts: Vec<&'static str> = if options.extract_office_formats {
+        crate::format_miner::supported_formats()
+    } else {
+        Vec::new()
+    };
+    let format_miner = if options.extract_office_formats {
+        Some(crate::format_miner::FormatMiner::new())
+    } else {
+        None
+    };
 
     for path in files {
         if let Some(l) = options.limit {
-            if processed_files >= l {
+            if report.files_processed >= l {
                 break;
             }
         }
         let source_file = path.to_string_lossy().to_string();
 
-        // Fast check: mtime
         let current_mtime = fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
@@ -437,31 +674,63 @@ pub async fn mine_project(
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
 
-        if !options.dry_run {
-            if let Some(stored_mtime) = vs.get_source_mtime(&source_file)? {
+        if let Some(store) = vs.as_ref() {
+            if let Some(stored_mtime) = store.get_source_mtime(&source_file)? {
                 if (stored_mtime - current_mtime).abs() < 0.001 {
-                    processed_files += 1;
+                    report.files_skipped_mtime += 1;
+                    report.files_processed += 1;
                     continue;
                 }
             }
         }
 
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Some((room, _ids, documents, metadatas)) = process_project_file(
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let ext_with_dot = format!(".{}", ext);
+
+        let content_opt = if options.extract_office_formats
+            && office_exts.contains(&ext_with_dot.as_str())
+            && !READABLE_EXTENSIONS.contains(&ext_with_dot.as_str())
+        {
+            format_miner
+                .as_ref()
+                .and_then(|fm| fm.extract_text(&path).0)
+        } else {
+            fs::read_to_string(&path).ok()
+        };
+
+        if let Some(content) = content_opt {
+            if options.redetect_origin && origin_samples.len() < MAX_ORIGIN_SAMPLES {
+                let sample: String = content.chars().take(MAX_ORIGIN_SAMPLE_CHARS).collect();
+                if !sample.trim().is_empty() {
+                    origin_samples.push(sample);
+                }
+            }
+
+            if let Some((room, _ids, documents, metadatas)) = process_project_file_with_options(
                 &content,
                 &wing_name,
                 &source_file,
                 &path,
                 config,
                 &project_path,
+                &options,
             ) {
-                let mut count = 0usize;
-                for (doc, mut meta) in documents.into_iter().zip(metadatas) {
-                    if let Some(agent_name) = &options.agent {
-                        meta.insert("author".to_string(), json!(agent_name));
-                    }
+                let was_truncated = metadatas
+                    .first()
+                    .and_then(|m| m.get("truncated"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if was_truncated {
+                    report.files_truncated_by_chunk_limit += 1;
+                }
 
-                    if !options.dry_run {
+                let mut count = 0usize;
+                for doc in documents {
+                    if let Some(store) = vs.as_mut() {
                         batch_texts.push(doc);
                         batch_wings.push(wing_name.clone());
                         batch_rooms.push(room.clone());
@@ -469,23 +738,22 @@ pub async fn mine_project(
                         batch_mtimes.push(Some(current_mtime));
 
                         if batch_texts.len() >= BATCH_SIZE {
-                            vs.add_memories_batch(
+                            store.add_memories_batch(
                                 std::mem::take(&mut batch_texts),
                                 std::mem::take(&mut batch_wings),
                                 std::mem::take(&mut batch_rooms),
                                 std::mem::take(&mut batch_sources),
                                 std::mem::take(&mut batch_mtimes),
                             )?;
-
-                            // Periodic save to prevent data loss on crash
-                            processed_files += 1; // Reuse for batch count
-                            if processed_files % 10 == 0 {
-                                vs.save_index(config.config_dir.join("vectors.usearch"))?;
+                            batch_flushes += 1;
+                            if batch_flushes.is_multiple_of(10) {
+                                store.save_index_for_config(config)?;
                             }
                         }
                     }
                     count += 1;
                 }
+                report.drawers_filed += count;
                 let filename = path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -502,13 +770,18 @@ pub async fn mine_project(
                 );
             }
         }
-        processed_files += 1;
+        report.files_processed += 1;
     }
 
-    if !options.dry_run {
-        // Flush remaining batch
+    if options.redetect_origin {
+        report.detected_origin = Some(crate::corpus_origin::detect_origin_heuristic(
+            &origin_samples,
+        ));
+    }
+
+    if let Some(store) = vs.as_mut() {
         if !batch_texts.is_empty() {
-            vs.add_memories_batch(
+            store.add_memories_batch(
                 batch_texts,
                 batch_wings,
                 batch_rooms,
@@ -516,10 +789,10 @@ pub async fn mine_project(
                 batch_mtimes,
             )?;
         }
-        vs.save_index(config.config_dir.join("vectors.usearch"))?;
+        store.save_index_for_config(config)?;
     }
 
-    Ok(())
+    Ok(report)
 }
 
 fn hash_string(s: &str) -> String {

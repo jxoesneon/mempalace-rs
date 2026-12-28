@@ -1,0 +1,5 @@
+{"type":"user","content":[{"text":"preamble noise before metadata"}]}
+{"type":"session_metadata","session_id":"gem-001"}
+{"type":"user","timestamp":"2026-05-03T14:00:00Z","content":[{"text":"Plan the next sprint milestone and roadmap for the search architecture."}]}
+{"type":"message_update","tokens":15}
+{"type":"gemini","timestamp":"2026-05-03T14:00:05Z","content":[{"text":"Priority one is hybrid BM25 plus vector ranking with strict date filters and benchmarks."}]}
