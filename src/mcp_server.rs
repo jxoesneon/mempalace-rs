@@ -2406,20 +2406,8 @@ impl McpServer {
                     "UPDATE memories SET text_content = ?1, wing = ?2, room = ?3 WHERE id = ?4",
                     params![target_content, target_wing, target_room, id],
                 )?;
-                if store.index.contains(id as u64) {
-                    let _ = store.index.remove(id as u64);
-                }
-                let needed = store.index.size() + 1;
-                if needed > store.index.capacity() {
-                    store
-                        .index
-                        .reserve((needed * 2).max(64))
-                        .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-                }
-                store
-                    .index
-                    .add(id as u64, &vector)
-                    .map_err(|e| anyhow!("usearch add failed: {e}"))?;
+                store.delete_vector(id as u64)?;
+                store.upsert_vector(id as u64, &vector)?;
                 store.save_index_for_config(&self.config)?;
             } else {
                 store.db.execute(
