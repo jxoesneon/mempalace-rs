@@ -204,6 +204,50 @@ lazy_static::lazy_static! {
     };
 }
 
+pub use crate::general_extractor::{
+    extract_general, memory_type_to_room, GeneralExtractionOptions, GeneralExtractionResult,
+    GeneralMemoryDrawer,
+};
+
+/// Extraction strategy mirroring upstream `--extract exchange|general`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtractionMode {
+    #[default]
+    Exchange,
+    General,
+}
+
+impl ExtractionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exchange => "exchange",
+            Self::General => "general",
+        }
+    }
+}
+
+impl std::fmt::Display for ExtractionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl std::str::FromStr for ExtractionMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "exchange" => Ok(Self::Exchange),
+            "general" => Ok(Self::General),
+            _ => anyhow::bail!(
+                "invalid extraction mode '{}'; expected exchange or general",
+                s
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructuredMemory {
     pub content: String,

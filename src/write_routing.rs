@@ -197,6 +197,27 @@ pub fn choose_write_route(
     }
 }
 
+/// Evaluate the effective write-routing policy for an ingestion run and return
+/// an error when the policy blocks direct writes because the required daemon is
+/// unavailable.
+pub fn enforce_write_route(
+    policy_override: Option<WriteRoutingPolicy>,
+    config_policy: WriteRoutingPolicy,
+    daemon_available: bool,
+    daemon_can_start: bool,
+) -> Result<WriteRoutingDecision> {
+    let policy = policy_override.unwrap_or(config_policy);
+    let decision = choose_write_route(policy, daemon_available, daemon_can_start);
+    if decision.is_blocked() {
+        bail!(
+            "write routing policy '{}' blocked operation: {} (daemon unavailable and cannot auto-start)",
+            decision.policy,
+            decision.reason
+        );
+    }
+    Ok(decision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

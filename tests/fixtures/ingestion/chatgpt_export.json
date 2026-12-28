@@ -1,0 +1,58 @@
+[
+  {
+    "current_node": "m2_final",
+    "mapping": {
+      "root": {"parent": null, "message": null, "children": ["m1"]},
+      "m1": {
+        "parent": "root",
+        "message": {
+          "author": {"role": "user"},
+          "create_time": 1777800000,
+          "content": {"parts": ["Should we migrate the backend service architecture to async Rust?"]}
+        },
+        "children": ["m2_draft", "m2_final"]
+      },
+      "m2_draft": {
+        "parent": "m1",
+        "message": {
+          "author": {"role": "assistant"},
+          "create_time": 1777800005,
+          "content": {"parts": ["Draft response that should be excluded from active branch."]}
+        },
+        "children": []
+      },
+      "m2_final": {
+        "parent": "m1",
+        "message": {
+          "author": {"role": "assistant"},
+          "create_time": 1777800010,
+          "content": {"parts": ["Yes, migrating to tokio async Rust improves concurrency and reduces memory overhead."]}
+        },
+        "children": []
+      }
+    }
+  },
+  {
+    "mapping": {
+      "root": {"parent": null, "message": null, "children": ["n1"]},
+      "n1": {
+        "parent": "root",
+        "message": {
+          "author": {"role": "user"},
+          "create_time": 1777800100,
+          "content": {"parts": ["I feel grateful and proud that our team resolved the difficult deployment issue."]}
+        },
+        "children": ["n2"]
+      },
+      "n2": {
+        "parent": "n1",
+        "message": {
+          "author": {"role": "assistant"},
+          "create_time": 1777800105,
+          "content": {"parts": ["That was a major milestone for everyone working on the release pipeline."]}
+        },
+        "children": []
+      }
+    }
+  }
+]

@@ -696,7 +696,8 @@ pub fn is_claude_projects_root(path: &Path) -> bool {
 }
 
 fn normalize_content(content: &str) -> String {
-    content.replace("\r\n", "\n").replace("\u{feff}", "")
+    let cleaned = content.replace("\r\n", "\n").replace('\u{feff}', "");
+    crate::normalize::normalize_transcript(&cleaned)
 }
 
 fn is_common_word(name: &str) -> bool {
