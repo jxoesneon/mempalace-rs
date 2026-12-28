@@ -15,10 +15,10 @@ cargo bench
 <!-- BENCH_TABLE_START -->
 | Operation          | Throughput        | Latency |
 |--------------------|-------------------|---------|
-| AAAK Compression   | ~6615 ops/sec     | 151 µs  |
-| Entity Detection   | ~431139 ops/sec   | 2 µs    |
-| Token Counting     | ~5558212 ops/sec  | 180 ns  |
-| Compression Stats  | ~2257055 ops/sec  | 443 ns  |
+| AAAK Compression   | ~8081 ops/sec     | 124 µs  |
+| Entity Detection   | ~457237 ops/sec   | 2 µs    |
+| Token Counting     | ~6816165 ops/sec  | 147 ns  |
+| Compression Stats  | ~2395449 ops/sec  | 417 ns  |
 <!-- BENCH_TABLE_END -->
 
 **Binary Size**: 7.9 MB (release build)  
@@ -32,10 +32,10 @@ MemPalace-RS adheres to the **2026 Gold Standards** for AI memory validation. We
 <!-- GOLD_STANDARD_START -->
 | Benchmark | Score | Metric | Latency |
 |-----------|-------|--------|---------|
-| **RULER     ** | 1.000 | nDCG       | 133.0 ms |
-| **STRUCTMEM ** | 1.000 | Structural | 37.0 ms |
-| **BABILONG  ** | 1.000 | Reasoning  | 46.0 ms |
-| **BEAM      ** | 1.000 | Nugget     | 26.0 ms |
+| **RULER     ** | 1.000 | nDCG       | 110.0 ms |
+| **STRUCTMEM ** | 1.000 | Structural | 29.0 ms |
+| **BABILONG  ** | 1.000 | Reasoning  | 39.0 ms |
+| **BEAM      ** | 1.000 | Nugget     | 20.0 ms |
 <!-- GOLD_STANDARD_END -->
 
 > [!IMPORTANT]
