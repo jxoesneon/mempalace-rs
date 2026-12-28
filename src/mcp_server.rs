@@ -2446,12 +2446,12 @@ impl McpServer {
                 let orphan_count = report.orphans.len();
                 let scanned = report.scanned;
                 let deleted = report.deleted;
-                let mut value = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+                let mut value = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("success".to_string(), json!(true));
                     obj.insert(
                         "kept".to_string(),
-                        json!(report.scanned.saturating_sub(orphan_count)),
+                        json!(scanned.saturating_sub(orphan_count)),
                     );
                     obj.insert("gitignored".to_string(), json!(gitignored));
                     obj.insert("missing".to_string(), json!(missing));
