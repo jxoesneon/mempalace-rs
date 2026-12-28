@@ -102,7 +102,7 @@ fn test_cli_init_instructions_backup_and_integrity_without_embedder() {
         stderr_str(&init_out)
     );
     assert!(project.join("mempalace.yaml").exists());
-    let config_dir = home.join(".mempalace");
+    let config_dir = home.join(".config").join("mempalace");
     assert!(config_dir.join("entity_registry.json").exists());
     assert!(config_dir.join("aaak_entities.md").exists());
     assert!(config_dir.join("critical_facts.md").exists());
@@ -216,7 +216,7 @@ fn test_cli_export_and_sync_orphan_lifecycle_without_embedder() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let palace = tmp.path().join("palace");
-    let config_dir = home.join(".mempalace");
+    let config_dir = home.join(".config").join("mempalace");
     let project = tmp.path().join("repo");
     fs::create_dir_all(&config_dir).unwrap();
     fs::create_dir_all(&palace).unwrap();
@@ -452,11 +452,19 @@ fn test_cli_end_to_end_mine_search_wakeup_repair_with_embedder() {
     let repair_dry = run_cli(&home, &palace, &["repair", "--dry-run"]);
     assert!(repair_dry.status.success());
     assert!(stdout_str(&repair_dry).contains("[DRY RUN]"));
-    assert!(!home.join(".mempalace").join("backups").exists());
+    assert!(!home
+        .join(".config")
+        .join("mempalace")
+        .join("backups")
+        .exists());
 
     // repair creates a pre-repair backup and rebuilds index cleanly
     let repair_out = run_cli(&home, &palace, &["repair", "--backup"]);
     assert!(repair_out.status.success(), "{}", stderr_str(&repair_out));
     assert!(stdout_str(&repair_out).contains("Pre-repair backup written"));
-    assert!(home.join(".mempalace").join("backups").exists());
+    assert!(home
+        .join(".config")
+        .join("mempalace")
+        .join("backups")
+        .exists());
 }
