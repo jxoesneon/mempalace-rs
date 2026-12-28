@@ -173,17 +173,128 @@ pub fn parse_date_bound(value: Option<&str>, field_name: &str) -> Result<Option<
     ))
 }
 
+fn cjk_tokens(run: &str) -> Vec<String> {
+    let chars: Vec<char> = run.chars().collect();
+    if chars.len() == 1 {
+        return vec![run.to_string()];
+    }
+    let mut tokens: Vec<String> = chars
+        .windows(2)
+        .map(|pair| pair.iter().collect::<String>())
+        .collect();
+    if chars.len() > 2 {
+        tokens.push(run.to_string());
+    }
+    tokens
+}
+
+/// Lowercased upstream-style lexical tokens. CJK runs are additionally split
+/// into overlapping character bigrams so unsegmented text can match.
+pub fn tokenize(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return vec![];
+    }
+    let lowered = text.to_lowercase();
+    let token_re = regex::Regex::new(r"\w{2,}").unwrap();
+    let cjk_re = regex::Regex::new(
+        r"[\u{3040}-\u{30ff}\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}\u{f900}-\u{faff}]+",
+    )
+    .unwrap();
+    let mut tokens = Vec::new();
+    for token_match in token_re.find_iter(&lowered) {
+        let run = token_match.as_str();
+        let mut position = 0usize;
+        for cjk_match in cjk_re.find_iter(run) {
+            if cjk_match.start() > position {
+                tokens.push(run[position..cjk_match.start()].to_string());
+            }
+            tokens.extend(cjk_tokens(cjk_match.as_str()));
+            position = cjk_match.end();
+        }
+        if position < run.len() {
+            tokens.push(run[position..].to_string());
+        }
+    }
+    tokens
+}
+
+/// Okapi-BM25 over the supplied candidate documents, using upstream's smoothed
+/// inverse-document-frequency form. Fusion intentionally uses this
+/// candidate-relative score rather than the whole-table FTS score.
+pub fn bm25_scores(query: &str, documents: &[&str]) -> Vec<f32> {
+    const K1: f32 = 1.5;
+    const B: f32 = 0.75;
+
+    let n_docs = documents.len();
+    let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
+    if query_terms.is_empty() || n_docs == 0 {
+        return vec![0.0; n_docs];
+    }
+
+    let tokenized: Vec<Vec<String>> = documents.iter().map(|doc| tokenize(doc)).collect();
+    let doc_lens: Vec<usize> = tokenized.iter().map(Vec::len).collect();
+    if !doc_lens.iter().any(|len| *len > 0) {
+        return vec![0.0; n_docs];
+    }
+    let avgdl = (doc_lens.iter().sum::<usize>() as f32 / n_docs as f32).max(1.0);
+
+    let mut document_frequency: HashMap<String, usize> = query_terms
+        .iter()
+        .map(|term| (term.clone(), 0usize))
+        .collect();
+    for tokens in &tokenized {
+        let unique: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+        for term in &query_terms {
+            if unique.contains(term.as_str()) {
+                if let Some(count) = document_frequency.get_mut(term) {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    let inverse_document_frequency: HashMap<String, f32> = query_terms
+        .iter()
+        .map(|term| {
+            let df = document_frequency.get(term).copied().unwrap_or(0) as f32;
+            let idf = ((n_docs as f32 - df + 0.5) / (df + 0.5) + 1.0).ln();
+            (term.clone(), idf)
+        })
+        .collect();
+
+    tokenized
+        .iter()
+        .zip(doc_lens.iter())
+        .map(|(tokens, doc_len)| {
+            if *doc_len == 0 {
+                return 0.0;
+            }
+            let mut term_frequency: HashMap<&str, usize> = HashMap::new();
+            for token in tokens {
+                if query_terms.contains(token) {
+                    *term_frequency.entry(token.as_str()).or_insert(0) += 1;
+                }
+            }
+            let mut score = 0.0;
+            for (term, frequency) in term_frequency {
+                let frequency = frequency as f32;
+                let numerator = frequency * (K1 + 1.0);
+                let denominator = frequency + K1 * (1.0 - B + B * *doc_len as f32 / avgdl);
+                let idf = inverse_document_frequency.get(term).copied().unwrap_or(0.0);
+                score += idf * numerator / denominator;
+            }
+            score
+        })
+        .collect()
+}
+
 /// Builds a safe FTS5 `MATCH` expression using upstream's `\w{2,}` token rule.
 /// Terms are OR-ed like upstream lexical candidates and individually quoted so
 /// punctuation in user input cannot become FTS syntax.
 pub fn fts_match_query(query: &str) -> Option<String> {
-    let token_re = regex::Regex::new(r"\w{2,}").ok()?;
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
-    let lowered_query = query.to_lowercase();
-    for capture in token_re.find_iter(&lowered_query) {
-        let token = capture.as_str();
-        if seen.insert(token.to_string()) {
+    for token in tokenize(query) {
+        if seen.insert(token.clone()) {
             terms.push(format!("\"{}\"", token.replace('"', "\"\"")));
         }
     }
@@ -326,6 +437,7 @@ pub fn merge_union_hits(
     vector_records: Vec<MemoryRecord>,
     lexical_hits: Vec<LexicalHit>,
     lexical_distances: &HashMap<i64, Option<f32>>,
+    query: &str,
     fusion: HybridFusion,
     limit: usize,
 ) -> Vec<HybridHit> {
@@ -352,23 +464,24 @@ pub fn merge_union_hits(
         }
     }
 
-    let max_bm25 = hits
+    let documents: Vec<&str> = hits
         .iter()
-        .filter_map(|hit| hit.bm25_score)
-        .fold(0.0_f32, f32::max);
+        .map(|hit| hit.memory.text_content.as_str())
+        .collect();
+    let bm25_raw = bm25_scores(query, &documents);
+    for (hit, raw) in hits.iter_mut().zip(bm25_raw.iter()) {
+        hit.bm25_score = Some((raw * 1000.0).round() / 1000.0);
+    }
+    let max_bm25 = bm25_raw.iter().copied().fold(0.0_f32, f32::max);
 
     match fusion {
         HybridFusion::WeightedLinear => {
-            for hit in &mut hits {
+            for (hit, raw) in hits.iter_mut().zip(bm25_raw.iter()) {
                 let vector_similarity = hit
                     .vector_distance
                     .map(|distance| (1.0 - distance).max(0.0))
                     .unwrap_or(0.0);
-                let bm25_norm = if max_bm25 > 0.0 {
-                    hit.bm25_score.unwrap_or(0.0) / max_bm25
-                } else {
-                    0.0
-                };
+                let bm25_norm = if max_bm25 > 0.0 { *raw / max_bm25 } else { 0.0 };
                 hit.fused_score = VECTOR_WEIGHT * vector_similarity + BM25_WEIGHT * bm25_norm;
             }
         }
@@ -385,10 +498,11 @@ pub fn merge_union_hits(
                 .map(|(rank, (index, _))| (index, rank + 1))
                 .collect();
 
-            let mut bm25_order: Vec<(usize, f32)> = hits
+            let mut bm25_order: Vec<(usize, f32)> = bm25_raw
                 .iter()
                 .enumerate()
-                .filter_map(|(index, hit)| hit.bm25_score.map(|score| (index, score)))
+                .filter(|(_, score)| **score > 0.0)
+                .map(|(index, score)| (index, *score))
                 .collect();
             bm25_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             let mut bm25_ranks: HashMap<usize, usize> = HashMap::new();
@@ -433,6 +547,7 @@ pub fn merge_union_hits(
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             })
+            .then_with(|| b.memory.valid_from.cmp(&a.memory.valid_from))
             .then_with(|| a.memory.id.cmp(&b.memory.id))
     });
     for hit in &mut hits {
@@ -440,4 +555,82 @@ pub fn merge_union_hits(
     }
     hits.truncate(limit);
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: i64, text: &str, score: f32) -> MemoryRecord {
+        MemoryRecord {
+            id,
+            text_content: text.to_string(),
+            wing: "wing".to_string(),
+            room: "room".to_string(),
+            source_file: None,
+            valid_from: 0,
+            valid_to: None,
+            score,
+            importance: 5.0,
+        }
+    }
+
+    fn lexical(id: i64, text: &str) -> LexicalHit {
+        LexicalHit {
+            memory: record(id, text, 1.0),
+            bm25_score: 1.0,
+            drawer_id: None,
+        }
+    }
+
+    #[test]
+    fn weighted_linear_prefers_perfect_vector_hit_over_lexical_only_signal() {
+        let query = "quantum entanglement";
+        let hits = merge_union_hits(
+            vec![record(1, "zebra quark", 1.0)],
+            vec![lexical(2, query)],
+            &HashMap::from([(2, Some(1.0))]),
+            query,
+            HybridFusion::WeightedLinear,
+            2,
+        );
+        assert_eq!(hits[0].memory.text_content, "zebra quark");
+    }
+
+    #[test]
+    fn rrf_rewards_independent_vector_and_bm25_ranks() {
+        let query = "quantum entanglement";
+        let hits = merge_union_hits(
+            vec![record(1, "zebra quark", 1.0)],
+            vec![lexical(2, query)],
+            &HashMap::from([(2, Some(1.0))]),
+            query,
+            HybridFusion::Rrf,
+            2,
+        );
+        assert_eq!(hits[0].memory.text_content, query);
+    }
+
+    #[test]
+    fn rrf_candidate_without_distance_gets_no_vector_rank_but_loses_tie() {
+        let query = "quantum entanglement";
+        let hits = merge_union_hits(
+            vec![record(1, "zebra quark", 1.0)],
+            vec![lexical(2, query)],
+            &HashMap::new(),
+            query,
+            HybridFusion::Rrf,
+            2,
+        );
+        assert_eq!(hits[0].memory.text_content, "zebra quark");
+        assert_eq!(hits[1].memory.text_content, query);
+    }
+
+    #[test]
+    fn cjk_tokenization_keeps_bigrams_and_whole_run() {
+        let tokens = tokenize("検索語");
+        assert!(tokens.iter().any(|token| token == "検索"));
+        assert!(tokens.iter().any(|token| token == "索語"));
+        assert!(tokens.iter().any(|token| token == "検索語"));
+    }
 }

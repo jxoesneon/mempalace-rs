@@ -298,6 +298,7 @@ impl Searcher {
                     vector_records,
                     admitted_lexical,
                     &lexical_distances,
+                    query,
                     options.fusion,
                     n_results,
                 ))
