@@ -9,10 +9,8 @@ use crate::config::MempalaceConfig;
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::fs;
-use std::path::Path;
 
-const MAX_WAKEUP_MEMORIES: usize = 15;
-const MAX_SNIPPET_CHARS: usize = 240;
+const MAX_WAKEUP_MEMORIES: usize = 100;
 
 /// Compute a placeholder layered wake-up context.
 ///
@@ -23,87 +21,71 @@ pub fn compute_layers() -> Result<String> {
 
 fn render_identity(config: &MempalaceConfig) -> String {
     let path = config.identity_path();
-    let body = if path.exists() {
-        fs::read_to_string(&path)
-            .map(|s| s.trim().to_string())
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                "No identity configured. Create ~/.mempalace/identity.txt".to_string()
-            })
-    } else {
-        "No identity configured. Create ~/.mempalace/identity.txt".to_string()
-    };
-    format!("## L0 — IDENTITY\n{body}")
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = normalized.chars().take(max_chars).collect();
-    if normalized.chars().count() > max_chars {
-        out.push_str("...");
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(&path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
     }
-    out
-}
-
-fn source_name(source_file: Option<&str>) -> &str {
-    source_file
-        .and_then(|source| Path::new(source).file_name())
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
+    "## L0 — IDENTITY
+No identity configured. Create ~/.mempalace/identity.txt"
+        .to_string()
 }
 
 fn render_l1_from_conn(conn: &Connection, wing: Option<&str>) -> Result<String> {
     let sql = if wing.is_some() {
-        "SELECT text_content, wing, room, source_file FROM memories \
-         WHERE wing = ?1 ORDER BY valid_from DESC LIMIT ?2"
+        "SELECT text_content, room, source_file, importance_score FROM memories WHERE wing = ?1 ORDER BY valid_from DESC LIMIT ?2"
     } else {
-        "SELECT text_content, wing, room, source_file FROM memories \
-         ORDER BY valid_from DESC LIMIT ?1"
+        "SELECT text_content, room, source_file, importance_score FROM memories ORDER BY valid_from DESC LIMIT ?1"
     };
 
     let mut stmt = conn.prepare(sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, f32>(3)?,
+        ))
+    };
     let rows = if let Some(w) = wing {
-        stmt.query_map(rusqlite::params![w, MAX_WAKEUP_MEMORIES as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        stmt.query_map(rusqlite::params![w, MAX_WAKEUP_MEMORIES as i64], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
-        stmt.query_map(rusqlite::params![MAX_WAKEUP_MEMORIES as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        stmt.query_map(rusqlite::params![MAX_WAKEUP_MEMORIES as i64], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
     if rows.is_empty() {
         return Ok("## L1 — No memories yet.".to_string());
     }
 
-    let mut lines = vec![format!("## L1 — RECENT MEMORIES ({} drawers)", rows.len())];
-    for (content, wing_name, room, source_file) in rows {
-        let source = source_name(source_file.as_deref());
-        let suffix = if source.is_empty() {
-            String::new()
-        } else {
-            format!("  ({source})")
-        };
-        lines.push(format!(
-            "  [{wing_name}/{room}] {}{}",
-            truncate_chars(&content, MAX_SNIPPET_CHARS),
-            suffix
-        ));
-    }
-    Ok(lines.join("\n"))
+    let docs: Vec<String> = rows.iter().map(|(text, _, _, _)| text.clone()).collect();
+    let metas: Vec<Option<serde_json::Map<String, serde_json::Value>>> = rows
+        .iter()
+        .map(|(_, room, source_file, importance)| {
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                "importance".to_string(),
+                serde_json::Value::Number(
+                    serde_json::Number::from_f64(*importance as f64)
+                        .unwrap_or_else(|| serde_json::Number::from(0)),
+                ),
+            );
+            meta.insert("room".to_string(), serde_json::Value::String(room.clone()));
+            if let Some(source) = source_file {
+                meta.insert(
+                    "source_file".to_string(),
+                    serde_json::Value::String(source.clone()),
+                );
+            }
+            Some(meta)
+        })
+        .collect();
+
+    Ok(crate::dialect::Dialect::default().generate_layer1(&docs, &metas))
 }
 
 /// Render the L0+L1 wake-up context without initializing the embedder.
@@ -183,7 +165,7 @@ mod tests {
         let text = wake_up_context(&config, Some("alpha")).unwrap();
         assert!(text.contains("Test identity"));
         assert!(text.contains("needle memory"));
-        assert!(text.contains("[alpha/backend]"));
+        assert!(text.contains("### BACKEND"));
 
         let filtered = wake_up_context(&config, Some("other")).unwrap();
         assert!(filtered.contains("## L1 — No memories yet."));
