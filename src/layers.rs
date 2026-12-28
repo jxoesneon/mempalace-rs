@@ -38,7 +38,7 @@ fn render_identity(config: &MempalaceConfig) -> String {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let normalized = text.trim().split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = normalized.chars().take(max_chars).collect();
     if normalized.chars().count() > max_chars {
         out.push_str("...");
