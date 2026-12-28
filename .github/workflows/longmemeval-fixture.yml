@@ -1,0 +1,83 @@
+name: LongMemEval Fixture
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: longmemeval-fixture-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fixture:
+    name: Deterministic real-dataset fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-longmemeval-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-longmemeval-cargo-
+
+      - name: Cache embedding model
+        uses: actions/cache@v5
+        with:
+          path: ~/.fastembed_cache
+          key: longmemeval-allminilm-l6-v2-v1
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev ca-certificates
+
+      - name: Download embedding model
+        run: cargo run --locked --bin download-model
+
+      - name: Run LongMemEval fixture twice and compare JSON
+        run: cargo test --locked --test longmemeval_fixture_test -- --nocapture
+        env:
+          MEMPALACE_LONGMEMEVAL_TWICE: 1
+          MEMPALACE_LONGMEMEVAL_OUTPUT: target/longmemeval-fixture-results.json
+
+      - name: Validate deterministic JSON shape
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path('target/longmemeval-fixture-results.json')
+          data = json.loads(path.read_text(encoding='utf-8'))
+          required = {'benchmark', 'dataset', 'fixture_sha256', 'mode', 'question_count', 'recall_at_5', 'recall_at_10', 'ndcg_at_10', 'questions'}
+          missing = required - data.keys()
+          if missing:
+              raise SystemExit(f'missing keys: {sorted(missing)}')
+          if data['benchmark'] != 'longmemeval' or data['question_count'] != 5 or len(data['questions']) != 5:
+              raise SystemExit('unexpected fixture result shape')
+          if 'total_time_secs' in data or 'avg_ms_per_query' in data:
+              raise SystemExit('non-deterministic timing fields leaked into JSON')
+          print(json.dumps({k: data[k] for k in ['recall_at_5', 'recall_at_10', 'ndcg_at_10', 'question_count']}, sort_keys=True))
+          PY
+
+      - name: Upload fixture result
+        uses: actions/upload-artifact@v6
+        with:
+          name: longmemeval-fixture-results
+          path: target/longmemeval-fixture-results.json
+          retention-days: 14

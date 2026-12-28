@@ -943,6 +943,15 @@ pub enum BenchCommands {
     },
     #[command(about = "Run BEAM memory benchmark")]
     Beam,
+    #[command(about = "Run the deterministic LongMemEval fixture retrieval benchmark")]
+    Longmemeval {
+        #[arg(long, default_value = "benchmarks/fixtures/longmemeval_s_smoke.json")]
+        path: String,
+        #[arg(long, default_value = "raw", help = "Indexing mode: raw or aaak")]
+        mode: String,
+        #[arg(long, help = "Optional path to write the JSON result")]
+        output: Option<String>,
+    },
 }
 
 fn open_storage(config: &MempalaceConfig) -> Result<Storage> {
@@ -3464,6 +3473,17 @@ async fn run_app(cli: Cli) -> Result<()> {
         }
 
         Commands::Benchmark { bench_type } => {
+            if let BenchCommands::Longmemeval { path, mode, output } = &bench_type {
+                let result =
+                    mempalace_rs::benchmark::run_longmemeval(Path::new(path), mode).await?;
+                let json = serde_json::to_string_pretty(&result)?;
+                if let Some(output) = output {
+                    std::fs::write(output, format!("{json}\n"))?;
+                }
+                println!("{json}");
+                return Ok(());
+            }
+
             let temp_dir = tempfile::tempdir()?;
             let db_path = temp_dir.path().join("bench.db");
             let index_path = temp_dir.path().join("bench.index");
@@ -3482,6 +3502,9 @@ async fn run_app(cli: Cli) -> Result<()> {
                     Box::new(BeamBenchmark::new(Box::new(MockJudge))),
                     "BEAM".into(),
                 ),
+                BenchCommands::Longmemeval { .. } => {
+                    unreachable!("longmemeval returns before synthetic benchmark dispatch")
+                }
             };
 
             println!("\n  🚀 Running Benchmark: {}", name);
