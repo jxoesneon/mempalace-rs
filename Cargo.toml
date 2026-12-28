@@ -87,6 +87,10 @@ path = "src/main.rs"
 name = "mempalace-mcp"
 path = "src/bin/mempalace_mcp.rs"
 
+[[bin]]
+name = "mempalace-light-mcp"
+path = "src/bin/mempalace_light_mcp.rs"
+
 # NOTE: the former [patch.crates-io] core2 workaround was removed —
 # bitstream-io 4.10.0 replaced core2 with no_std_io2, so the yanked
 # core2 dependency is no longer in the crate graph.

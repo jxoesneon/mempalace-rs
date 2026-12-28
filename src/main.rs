@@ -332,6 +332,11 @@ enum Commands {
     },
     #[command(name = "mcp-server", about = "Run the MCP server over stdio")]
     McpServer,
+    #[command(about = "Manage and execute harness hooks")]
+    Hook {
+        #[command(subcommand)]
+        hook_command: HookCommands,
+    },
 
     #[command(about = "Run evaluations and benchmarks")]
     Benchmark {
@@ -518,6 +523,20 @@ enum RoomsCommands {
         show: usize,
         #[arg(long, help = "Write the room changes")]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HookCommands {
+    #[command(about = "Execute hook logic using a JSON payload on stdin")]
+    Run {
+        #[arg(long, help = "Hook name: session-start, stop, session-end, precompact")]
+        hook: String,
+        #[arg(
+            long,
+            help = "Harness: claude-code, codex, cursor, dsh, gemini, generic"
+        )]
+        harness: String,
     },
 }
 
@@ -1107,6 +1126,25 @@ async fn run_app(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::Hook {
+        hook_command: HookCommands::Run {
+            ref hook,
+            ref harness,
+        },
+    } = cli.command
+    {
+        let config = MempalaceConfig::default();
+        let stdin = std::io::stdin();
+        let output = mempalace_rs::hooks_cli::execute_hook_stdin(
+            hook,
+            harness,
+            stdin.lock(),
+            &config.config_dir,
+        )?;
+        println!("{}", serde_json::to_string(&output)?);
+        return Ok(());
+    }
+
     let mut config = MempalaceConfig::default();
     if let Some(p) = cli.palace {
         config = config.with_palace_path(p);
@@ -1664,6 +1702,9 @@ async fn run_app(cli: Cli) -> Result<()> {
                 println!("\n  [DRY RUN] No changes were made to the database.");
             }
             println!();
+        }
+        Commands::Hook { .. } => {
+            unreachable!("hook commands return before storage initialization")
         }
         Commands::McpServer => {
             let _storage = open_storage(&config)?;

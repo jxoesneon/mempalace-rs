@@ -22,6 +22,7 @@ pub mod diary;
 pub mod diary_ingest;
 pub mod dynamics;
 pub mod embedder_factory;
+pub mod embedder_openai;
 pub mod embedding;
 pub mod entity_detector;
 pub mod entity_registry;

@@ -163,6 +163,13 @@ pub struct MockFileSystem {
 }
 
 #[cfg(test)]
+impl Default for MockFileSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
 impl MockFileSystem {
     pub fn new() -> Self {
         Self {
@@ -399,6 +406,289 @@ impl HooksCli {
     }
 }
 
+/// Harnesses accepted by the hook runtime. Aliases are normalized by
+/// [`normalize_harness`]; unknown names are rejected before any hook logic runs.
+pub const SUPPORTED_HARNESSES: &[&str] = &[
+    "claude-code",
+    "claude",
+    "codex",
+    "cursor",
+    "dsh",
+    "gemini",
+    "generic",
+];
+
+/// Stop-hook save interval, matching upstream.
+pub const STOP_SAVE_INTERVAL: usize = 15;
+
+/// Normalize a harness spelling to the canonical runtime family.
+pub fn normalize_harness(harness: &str) -> Result<&'static str> {
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => Ok("claude-code"),
+        "codex" => Ok("codex"),
+        "cursor" => Ok("cursor"),
+        "dsh" => Ok("dsh"),
+        "gemini" => Ok("gemini"),
+        "generic" => Ok("generic"),
+        other => anyhow::bail!("unknown harness: {other}"),
+    }
+}
+
+fn json_string(data: &Value, key: &str) -> Option<String> {
+    data.get(key).and_then(|v| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn nested_payload_string(data: &Value, key: &str) -> Option<String> {
+    json_string(data, key).or_else(|| {
+        data.get("payload")
+            .and_then(|payload| json_string(payload, key))
+    })
+}
+
+fn nested_payload_bool(data: &Value, key: &str) -> Option<bool> {
+    data.get(key).and_then(|v| v.as_bool()).or_else(|| {
+        data.get("payload")
+            .and_then(|payload| payload.get(key))
+            .and_then(|v| v.as_bool())
+    })
+}
+
+fn sanitize_session_id(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".into()
+    } else {
+        sanitized
+    }
+}
+
+/// Parsed common payload fields shared by Claude Code, Codex, Cursor, and
+/// compatible harnesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessInput {
+    pub session_id: String,
+    pub transcript_path: String,
+    pub stop_hook_active: bool,
+}
+
+/// Parse a harness JSON payload. Harnesses differ in envelope details, but the
+/// hook contract carries these fields either at the root or beneath `payload`.
+pub fn parse_harness_input(data: &Value, harness: &str) -> Result<HarnessInput> {
+    normalize_harness(harness)?;
+    let session = nested_payload_string(data, "session_id")
+        .or_else(|| nested_payload_string(data, "sessionId"))
+        .unwrap_or_else(|| "unknown".into());
+    let transcript = nested_payload_string(data, "transcript_path")
+        .or_else(|| nested_payload_string(data, "transcriptPath"))
+        .unwrap_or_default();
+    let stop_active = nested_payload_bool(data, "stop_hook_active")
+        .or_else(|| nested_payload_bool(data, "stopHookActive"))
+        .unwrap_or(false);
+    Ok(HarnessInput {
+        session_id: sanitize_session_id(&session),
+        transcript_path: transcript,
+        stop_hook_active: stop_active,
+    })
+}
+
+fn content_has_command_message(content: &Value) -> bool {
+    match content {
+        Value::String(text) => text.contains("<command-message>"),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
+            .any(|text| text.contains("<command-message>")),
+        _ => false,
+    }
+}
+
+fn is_user_record(record: &Value) -> bool {
+    if let Some(message) = record.get("message") {
+        if message.get("role").and_then(|v| v.as_str()) == Some("user")
+            && !content_has_command_message(message.get("content").unwrap_or(&Value::Null))
+        {
+            return true;
+        }
+    }
+    if record.get("type").and_then(|v| v.as_str()) == Some("event_msg") {
+        if let Some(payload) = record.get("payload") {
+            if payload.get("type").and_then(|v| v.as_str()) == Some("user_message") {
+                let text = payload
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                return !text.contains("<command-message>");
+            }
+        }
+    }
+    if record.get("type").and_then(|v| v.as_str()) == Some("response_item") {
+        if let Some(payload) = record.get("payload") {
+            return payload.get("type").and_then(|v| v.as_str()) == Some("message")
+                && payload.get("role").and_then(|v| v.as_str()) == Some("user");
+        }
+    }
+    false
+}
+
+/// Count human messages in a JSONL transcript using the Claude Code and Codex
+/// record shapes. Cursor's Claude-compatible records are covered by the same
+/// `message.role == "user"` branch.
+pub fn count_human_messages(transcript_path: &Path) -> usize {
+    let Ok(content) = std::fs::read_to_string(transcript_path) else {
+        return 0;
+    };
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(is_user_record)
+        .count()
+}
+
+fn hook_state_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("hook_state")
+}
+
+fn read_save_marker(config_dir: &Path, session_id: &str) -> usize {
+    std::fs::read_to_string(hook_state_dir(config_dir).join(format!("{session_id}_last_save")))
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn write_save_marker(config_dir: &Path, session_id: &str, count: usize) {
+    let dir = hook_state_dir(config_dir);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(
+            dir.join(format!("{session_id}_last_save")),
+            count.to_string(),
+        );
+    }
+}
+
+fn clear_save_marker(config_dir: &Path, session_id: &str) {
+    let _ =
+        std::fs::remove_file(hook_state_dir(config_dir).join(format!("{session_id}_last_save")));
+}
+
+fn hook_settings(config_dir: &Path) -> HookSettings {
+    HooksCli::new(config_dir.to_path_buf())
+        .load_settings()
+        .unwrap_or_default()
+}
+
+fn hooks_auto_save(config_dir: &Path) -> bool {
+    if let Ok(raw) = std::env::var("MEMPALACE_HOOKS_AUTO_SAVE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    let path = config_dir.join(CONFIG_FILE);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|config| {
+            config
+                .get("hooks")
+                .and_then(|hooks| hooks.get("auto_save"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(true)
+}
+
+fn palace_or_config_exists(config_dir: &Path) -> bool {
+    config_dir.is_dir()
+        || PathBuf::from(crate::config::home_dir())
+            .join(".mempalace")
+            .is_dir()
+}
+
+/// Execute hook runtime logic against an already parsed payload and return the
+/// JSON object that must be written to stdout. The runtime is deliberately
+/// synchronous and local-only; stop-class hooks do no network or model work.
+pub fn execute_hook_payload(
+    hook_name: &str,
+    harness: &str,
+    data: &Value,
+    config_dir: &Path,
+) -> Result<Value> {
+    let harness = normalize_harness(harness)?;
+    let input = parse_harness_input(data, harness)?;
+    if !palace_or_config_exists(config_dir) {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+
+    match hook_name {
+        "session-start" => Ok(Value::Object(serde_json::Map::new())),
+        "session-end" => {
+            clear_save_marker(config_dir, &input.session_id);
+            Ok(Value::Object(serde_json::Map::new()))
+        }
+        "precompact" => Ok(Value::Object(serde_json::Map::new())),
+        "stop" => {
+            if !hooks_auto_save(config_dir) {
+                return Ok(Value::Object(serde_json::Map::new()));
+            }
+            let settings = hook_settings(config_dir);
+            if input.stop_hook_active && !settings.silent_save {
+                return Ok(Value::Object(serde_json::Map::new()));
+            }
+            let transcript = PathBuf::from(&input.transcript_path);
+            let count = if input.transcript_path.is_empty() {
+                0
+            } else {
+                count_human_messages(&transcript)
+            };
+            let last_save = read_save_marker(config_dir, &input.session_id);
+            let since_last = count.saturating_sub(last_save);
+            if count == 0 || since_last < STOP_SAVE_INTERVAL {
+                return Ok(Value::Object(serde_json::Map::new()));
+            }
+            write_save_marker(config_dir, &input.session_id, count);
+            if settings.silent_save {
+                Ok(serde_json::json!({
+                    "systemMessage": format!("checkpoint due — {since_last} messages ready to weave into the palace")
+                }))
+            } else {
+                Ok(serde_json::json!({
+                    "decision": "block",
+                    "reason": format!("MemPalace checkpoint is due after {since_last} new messages. Save the session memory before continuing.")
+                }))
+            }
+        }
+        other => anyhow::bail!("unknown hook: {other}"),
+    }
+}
+
+/// Read one JSON payload from stdin, execute a hook, and return the output
+/// object. Malformed stdin follows upstream behavior and is treated as `{}` so
+/// harnesses always receive valid JSON for known hooks.
+pub fn execute_hook_stdin(
+    hook_name: &str,
+    harness: &str,
+    input: impl std::io::Read,
+    config_dir: &Path,
+) -> Result<Value> {
+    let data = serde_json::from_reader::<_, Value>(input)
+        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+    execute_hook_payload(hook_name, harness, &data, config_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,9 +740,9 @@ mod tests {
             "/tmp/palace"
         );
         let hooks = config.get("hooks").unwrap().as_object().unwrap();
-        assert_eq!(hooks.get("auto_save").unwrap().as_bool().unwrap(), true);
-        assert_eq!(hooks.get("silent_save").unwrap().as_bool().unwrap(), false);
-        assert_eq!(hooks.get("desktop_toast").unwrap().as_bool().unwrap(), true);
+        assert!(hooks.get("auto_save").unwrap().as_bool().unwrap());
+        assert!(!hooks.get("silent_save").unwrap().as_bool().unwrap());
+        assert!(hooks.get("desktop_toast").unwrap().as_bool().unwrap());
     }
 
     #[test]
