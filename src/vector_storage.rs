@@ -15,7 +15,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tracing::info;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
-const VECTOR_DIMS: usize = 384;
+pub const VECTOR_DIMS: usize = 384;
+pub const DEFAULT_EMBEDDER_MODEL: &str = "AllMiniLML6V2";
 const HNSW_M: usize = 16;
 const HNSW_EF_CONSTRUCTION: usize = 128;
 pub const MAX_TOTAL_MEMORIES: u64 = 100_000;
@@ -75,6 +76,11 @@ pub struct VectorStorage {
 }
 
 impl VectorStorage {
+    /// Opens vector storage at the unified paths resolved from `config`.
+    pub fn open_for_config(config: &crate::config::MempalaceConfig) -> Result<Self> {
+        Self::new(config.vectors_db_path(), config.vectors_index_path())
+    }
+
     pub fn new(db_path: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
         let embedder = crate::embedder_factory::EmbedderFactory::get_embedder()?;
         Self::new_with_embedder(db_path, index_path, embedder)
@@ -85,14 +91,27 @@ impl VectorStorage {
         index_path: impl AsRef<Path>,
         embedder: Arc<Mutex<TextEmbedding>>,
     ) -> Result<Self> {
+        let db_path = db_path.as_ref();
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Cannot create parent directory for SQLite at {:?}", db_path)
+                })?;
+            }
+        }
+
         // 2. SQLite
-        let db = Connection::open(db_path.as_ref())
-            .with_context(|| format!("Cannot open SQLite at {:?}", db_path.as_ref()))?;
+        let db = Connection::open(db_path)
+            .with_context(|| format!("Cannot open SQLite at {:?}", db_path))?;
 
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS palace_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 text_content TEXT NOT NULL,
@@ -121,6 +140,48 @@ impl VectorStorage {
              CREATE INDEX IF NOT EXISTS idx_drawers_wing_room ON drawers (wing, room);
             ",
         )?;
+
+        // Record embedder identity metadata without overwriting existing values.
+        db.execute(
+            "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
+            params![DEFAULT_EMBEDDER_MODEL],
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('dimensions', ?1)",
+            params![VECTOR_DIMS.to_string()],
+        )?;
+
+        // Validate recorded embedder metadata against the active index configuration.
+        let stored_dims: Option<String> = db
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'dimensions'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(dims_str) = stored_dims {
+            if let Ok(dims) = dims_str.parse::<usize>() {
+                if dims != VECTOR_DIMS {
+                    return Err(anyhow!(
+                        "Palace vector dimension mismatch: palace recorded {dims}, active embedder produces {VECTOR_DIMS}"
+                    ));
+                }
+            }
+        }
+        let stored_model: Option<String> = db
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(model) = stored_model {
+            if model != DEFAULT_EMBEDDER_MODEL {
+                tracing::warn!(
+                    "Palace embedder model mismatch: palace recorded '{model}', active embedder is '{DEFAULT_EMBEDDER_MODEL}'"
+                );
+            }
+        }
 
         {
             let mut check_stmt = db.prepare("PRAGMA table_info(memories)")?;
@@ -714,9 +775,57 @@ impl VectorStorage {
         Ok(repaired)
     }
 
+    /// Saves the usearch index to the unified path resolved from `config`.
+    pub fn save_index_for_config(&self, config: &crate::config::MempalaceConfig) -> Result<()> {
+        self.save_index(config.vectors_index_path())
+    }
+
+    /// Reads a key from `palace_meta`.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to read palace_meta")
+    }
+
+    /// Upserts a key/value entry in `palace_meta`.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO palace_meta (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .context("Failed to write palace_meta")?;
+        Ok(())
+    }
+
+    /// Returns the recorded embedder model name, if present.
+    pub fn embedder_model(&self) -> Result<Option<String>> {
+        self.get_meta("embedder_model")
+    }
+
+    /// Returns the recorded vector dimensions, if present and numeric.
+    pub fn embedder_dimensions(&self) -> Result<Option<usize>> {
+        Ok(self.get_meta("dimensions")?.and_then(|s| s.parse().ok()))
+    }
+
     pub fn save_index(&self, index_path: impl AsRef<Path>) -> Result<()> {
+        let index_path = index_path.as_ref();
+        if let Some(parent) = index_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "Cannot create parent directory for usearch index at {:?}",
+                        index_path
+                    )
+                })?;
+            }
+        }
         let path = index_path
-            .as_ref()
             .to_str()
             .ok_or_else(|| anyhow!("Non-UTF8 path"))?;
         self.index
