@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -406,6 +406,175 @@ fn format_response(status: u16, reason: &str, body: String) -> String {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+// ---------------------------------------------------------------------------
+// Durable daemon job execution (upstream mempalace.service)
+// ---------------------------------------------------------------------------
+
+fn daemon_job_failure(message: impl Into<String>, exit_code: i64) -> Value {
+    json!({
+        "success": false,
+        "error": message.into(),
+        "exit_code": exit_code,
+    })
+}
+
+fn shape_mcp_tool_job_result(result: Value) -> Value {
+    if let Some(mut object) = result.as_object().cloned() {
+        if !object.contains_key("success") {
+            object.insert("success".to_string(), json!(!object.contains_key("error")));
+        }
+        let success = object
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        object
+            .entry("exit_code".to_string())
+            .or_insert_with(|| json!(if success { 0 } else { 1 }));
+        return Value::Object(object);
+    }
+    json!({
+        "success": true,
+        "value": result,
+        "exit_code": 0,
+    })
+}
+
+async fn run_tool_against_palace(
+    name: &str,
+    arguments: Value,
+    palace_path: &Path,
+    config_dir: Option<&Path>,
+) -> Value {
+    let config = crate::config::MempalaceConfig::new(config_dir.map(Path::to_path_buf))
+        .with_palace_path(palace_path.to_string_lossy().to_string());
+    let server = match crate::mcp_server::McpServer::new(config).await {
+        Ok(server) => server,
+        Err(err) => {
+            return daemon_job_failure(format!("failed to initialise MCP job runtime: {err}"), 1)
+        }
+    };
+    let response = server
+        .handle_tools_call(Some(json!({
+            "name": name,
+            "arguments": arguments,
+        })))
+        .await;
+    match response {
+        Ok(wrapper) => {
+            let text = wrapper["content"][0]["text"].as_str().unwrap_or_default();
+            let result = serde_json::from_str(text).unwrap_or_else(|_| json!({"value": text}));
+            shape_mcp_tool_job_result(result)
+        }
+        Err(err) => daemon_job_failure(format!("MCP tool {name} failed: {err}"), 1),
+    }
+}
+
+/// Execute an MCP write tool as a durable daemon job.
+///
+/// Mirrors upstream `service.run_mcp_tool`: the queue is a durable write
+/// surface, not a general MCP transport, so read, maintenance, and unknown
+/// tools are rejected before any palace runtime is constructed.
+pub async fn run_mcp_tool(payload: &Value, palace_path: &Path, config_dir: Option<&Path>) -> Value {
+    let name = payload
+        .get("name")
+        .or_else(|| payload.get("tool"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let arguments = payload
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return daemon_job_failure("arguments must be an object", 2);
+    }
+    let classification = crate::tool_capabilities::classify_tool(name);
+    if classification != crate::tool_capabilities::ToolCapability::Write {
+        return daemon_job_failure(
+            format!(
+                "daemon mcp_tool only accepts write tools; '{}' is {}",
+                if name.is_empty() { "<missing>" } else { name },
+                format!("{:?}", classification).to_ascii_lowercase()
+            ),
+            2,
+        );
+    }
+    run_tool_against_palace(name, arguments, palace_path, config_dir).await
+}
+
+async fn run_sweep_job(payload: Value, palace_path: &Path, config_dir: Option<&Path>) -> Value {
+    let Some(target_raw) = payload.get("target").and_then(Value::as_str) else {
+        return daemon_job_failure("sweep target must be a non-empty path", 2);
+    };
+    if target_raw.trim().is_empty() {
+        return daemon_job_failure("sweep target must be a non-empty path", 2);
+    }
+    let target = PathBuf::from(crate::config::expand_tilde(target_raw));
+    let config = crate::config::MempalaceConfig::new(config_dir.map(Path::to_path_buf))
+        .with_palace_path(palace_path.to_string_lossy().to_string());
+    let target_for_error = target.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if target.is_file() {
+            crate::sweeper::sweep_file(&target, &config, None)
+                .and_then(|report| serde_json::to_value(report).map_err(Into::into))
+        } else if target.is_dir() {
+            crate::sweeper::sweep_directory(&target, &config)
+                .and_then(|report| serde_json::to_value(report).map_err(Into::into))
+        } else {
+            Err(anyhow!("Not a file or directory: {}", target.display()))
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => {
+            let failure_count = report["failures"].as_array().map_or(0, Vec::len);
+            json!({
+                "success": failure_count == 0,
+                "kind": "sweep",
+                "target": target_for_error.to_string_lossy(),
+                "result": report,
+                "error": (failure_count > 0).then(|| format!("{failure_count} file(s) failed to sweep")),
+                "exit_code": if failure_count == 0 { 0 } else { 2 },
+            })
+        }
+        Ok(Err(err)) => daemon_job_failure(format!("sweep failed: {err}"), 1),
+        Err(err) => daemon_job_failure(format!("sweep task failed: {err}"), 1),
+    }
+}
+
+/// Execute one durable daemon job and return a JSON-serializable result.
+///
+/// Dedicated maintenance kinds reuse the corresponding MCP implementations so
+/// argument validation and storage behavior stay in one place. `echo`, `noop`,
+/// `test`, and `status` are tiny local smoke-test kinds used by the Rust queue
+/// acceptance tests; they do not touch palace content.
+pub async fn execute_job(
+    kind: &str,
+    payload: Value,
+    palace_path: &Path,
+    config_dir: Option<&Path>,
+) -> Value {
+    match kind {
+        "echo" | "noop" | "test" => json!({
+            "success": true,
+            "exit_code": 0,
+            "payload": payload,
+        }),
+        "status" => json!({
+            "success": true,
+            "exit_code": 0,
+            "palace_path": palace_path.to_string_lossy(),
+        }),
+        "mcp_tool" => run_mcp_tool(&payload, palace_path, config_dir).await,
+        "mine" => run_tool_against_palace("mempalace_mine", payload, palace_path, config_dir).await,
+        "sync" => run_tool_against_palace("mempalace_sync", payload, palace_path, config_dir).await,
+        "sweep" => run_sweep_job(payload, palace_path, config_dir).await,
+        "diary_write" => {
+            run_tool_against_palace("mempalace_diary_write", payload, palace_path, config_dir).await
+        }
+        other => daemon_job_failure(format!("unknown daemon job kind: {other}"), 2),
+    }
 }
 
 #[cfg(test)]

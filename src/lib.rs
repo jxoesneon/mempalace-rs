@@ -6,6 +6,8 @@
 
 #![recursion_limit = "1024"]
 
+extern crate self as mempalace_rs;
+
 pub mod backups;
 pub mod benchmark;
 pub mod benchmarks;
@@ -16,6 +18,7 @@ pub mod convo_miner;
 pub mod convo_scanner;
 pub mod corpus_origin;
 pub mod daemon;
+mod daemon_queue;
 pub mod dedup;
 pub mod dialect;
 pub mod diary;
@@ -54,10 +57,13 @@ pub mod retention;
 pub mod revisions;
 pub mod room_detector_local;
 pub mod searcher;
+mod secret_file;
+pub mod serve;
 pub mod service;
 pub mod shared;
 pub mod sources;
 pub mod spellcheck;
+mod tool_capabilities;
 pub mod tunnels;
 pub use spellcheck::{should_skip, SpellChecker};
 pub mod split_mega_files;

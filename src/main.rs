@@ -332,6 +332,38 @@ enum Commands {
     },
     #[command(name = "mcp-server", about = "Run the MCP server over stdio")]
     McpServer,
+    #[command(about = "Manage the authenticated localhost daemon job queue")]
+    Daemon {
+        #[command(subcommand)]
+        daemon_command: DaemonCommands,
+    },
+    #[command(about = "Run the remote HTTP/TLS MCP server")]
+    Serve {
+        #[arg(long, default_value = "127.0.0.1", help = "Bind host")]
+        host: String,
+        #[arg(
+            long,
+            default_value_t = 8765,
+            help = "Bind port (0 selects an ephemeral port)"
+        )]
+        port: u16,
+        #[arg(
+            long,
+            help = "Bearer token (prefer MEMPALACE_MCP_HTTP_TOKEN or the generated token file)"
+        )]
+        token: Option<String>,
+        #[arg(long, help = "Reject mutating MCP tools with a read-only refusal")]
+        read_only: bool,
+        #[arg(long, help = "TLS certificate PEM path")]
+        tls_cert: Option<PathBuf>,
+        #[arg(long, help = "TLS private key PEM path")]
+        tls_key: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Generate/reuse a development self-signed TLS certificate"
+        )]
+        tls_self_signed: bool,
+    },
     #[command(about = "Manage and execute harness hooks")]
     Hook {
         #[command(subcommand)]
@@ -537,6 +569,42 @@ pub enum HookCommands {
             help = "Harness: claude-code, codex, cursor, dsh, gemini, generic"
         )]
         harness: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCommands {
+    #[command(about = "Start the localhost daemon in the background")]
+    Start {
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Loopback port (0 selects an ephemeral port)"
+        )]
+        port: u16,
+    },
+    #[command(
+        hide = true,
+        about = "Run the daemon in the foreground (internal child entrypoint)"
+    )]
+    Run {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    #[command(about = "Stop the running daemon")]
+    Stop,
+    #[command(about = "Show daemon health and queue counts")]
+    Status,
+    #[command(about = "List recent daemon jobs")]
+    Jobs {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    #[command(about = "Wait for a daemon job to reach a terminal state")]
+    Wait {
+        job_id: String,
+        #[arg(long, default_value_t = 60)]
+        timeout_seconds: u64,
     },
 }
 
@@ -1116,6 +1184,235 @@ fn handle_backup(action: BackupCommands, config: &MempalaceConfig) -> Result<()>
                 removed.len(),
                 dir.display()
             );
+        }
+    }
+    Ok(())
+}
+
+fn daemon_http_config(
+    config: &MempalaceConfig,
+    port: u16,
+) -> mempalace_rs::daemon::DaemonHttpConfig {
+    let palace_path = config.palace_dir();
+    let daemon_probe = mempalace_rs::daemon::Daemon::new(mempalace_rs::daemon::DaemonConfig::new(
+        &palace_path,
+        &config.config_dir,
+    ));
+    mempalace_rs::daemon::DaemonHttpConfig {
+        palace_path,
+        state_dir: daemon_probe.state_dir().to_path_buf(),
+        port,
+        config_dir: Some(config.config_dir.clone()),
+    }
+}
+
+#[cfg(windows)]
+fn clear_inherited_stdio_handles() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // Windows CreateProcess can inherit every inheritable handle, not just the
+    // three standard handles selected for the child. When `daemon start` itself
+    // runs in a shell pipeline, an inherited copy of that pipeline's write end
+    // in the long-lived daemon keeps the caller's pipe open forever. The daemon
+    // only needs its explicitly selected log/null handles, so make this parent's
+    // standard pipe handles non-inheritable immediately before spawning it.
+    unsafe {
+        for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(std_handle);
+            if !handle.is_null() {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+async fn daemon_health_request(
+    endpoint: &mempalace_rs::daemon::DaemonEndpoint,
+    token: &str,
+) -> Result<serde_json::Value> {
+    let client = reqwest::Client::new();
+    let url = format!("http://{}:{}/health", endpoint.host, endpoint.port);
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await?;
+    response.error_for_status_ref()?;
+    Ok(response.json().await?)
+}
+
+async fn handle_daemon_command(
+    daemon_command: DaemonCommands,
+    config: &MempalaceConfig,
+) -> Result<()> {
+    use mempalace_rs::daemon;
+    match daemon_command {
+        DaemonCommands::Run { port } => {
+            daemon::run_http_queue_foreground(daemon_http_config(config, port)).await?;
+        }
+        DaemonCommands::Start { port } => {
+            let state_dir = daemon_http_config(config, port).state_dir;
+            if let Ok(endpoint) = daemon::read_daemon_endpoint(&state_dir) {
+                if let Ok(token) = daemon::read_daemon_token(&state_dir) {
+                    if let Ok(health) = daemon_health_request(&endpoint, &token).await {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "already_running": true,
+                                "health": health,
+                            }))?
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+
+            std::fs::create_dir_all(&state_dir)?;
+            let log_path = state_dir.join("daemon.log");
+            let stdout = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            let stderr = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            let exe = std::env::current_exe()?;
+            let palace = config.palace_dir().to_string_lossy().to_string();
+            #[cfg(windows)]
+            clear_inherited_stdio_handles();
+            let mut command = std::process::Command::new(exe);
+            command
+                .arg("--palace")
+                .arg(palace)
+                .arg("daemon")
+                .arg("run")
+                .arg("--port")
+                .arg(port.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            }
+            let mut child = command.spawn().context("spawn daemon child process")?;
+
+            let endpoint_path = daemon::daemon_endpoint_path(&state_dir);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if endpoint_path.exists() {
+                    if let Ok(endpoint) = daemon::read_daemon_endpoint(&state_dir) {
+                        if endpoint.pid == child.id() {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": true,
+                                    "pid": child.id(),
+                                    "host": endpoint.host,
+                                    "port": endpoint.port,
+                                    "state_dir": state_dir,
+                                    "log": log_path,
+                                }))?
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                if let Some(status) = child.try_wait()? {
+                    anyhow::bail!(
+                        "daemon child exited before publishing its endpoint: {status}; see {}",
+                        log_path.display()
+                    );
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    anyhow::bail!(
+                        "daemon did not publish its endpoint within 10 seconds; see {}",
+                        log_path.display()
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        DaemonCommands::Stop => {
+            let state_dir = daemon_http_config(config, 0).state_dir;
+            let endpoint = daemon::read_daemon_endpoint(&state_dir)
+                .context("daemon endpoint not found; is it running?")?;
+            let token = daemon::read_daemon_token(&state_dir)?;
+            let client = reqwest::Client::new();
+            let url = format!("http://{}:{}/shutdown", endpoint.host, endpoint.port);
+            let response = client.post(url).bearer_auth(&token).send().await?;
+            response.error_for_status_ref()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"ok": true, "stopping": true, "pid": endpoint.pid})
+                )?
+            )
+        }
+        DaemonCommands::Status => {
+            let state_dir = daemon_http_config(config, 0).state_dir;
+            match daemon::read_daemon_endpoint(&state_dir)
+                .ok()
+                .zip(daemon::read_daemon_token(&state_dir).ok())
+            {
+                Some((endpoint, token)) => match daemon_health_request(&endpoint, &token).await {
+                    Ok(health) => println!("{}", serde_json::to_string_pretty(&health)?),
+                    Err(err) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::json!({"ok": false, "running": false, "error": err.to_string()})
+                        )?
+                    ),
+                },
+                None => println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"ok": true, "running": false})
+                    )?
+                ),
+            }
+        }
+        DaemonCommands::Jobs { limit } => {
+            let state_dir = daemon_http_config(config, 0).state_dir;
+            let endpoint = daemon::read_daemon_endpoint(&state_dir)
+                .context("daemon endpoint not found; is it running?")?;
+            let token = daemon::read_daemon_token(&state_dir)?;
+            let client = reqwest::Client::new();
+            let url = format!(
+                "http://{}:{}/jobs?limit={}",
+                endpoint.host, endpoint.port, limit
+            );
+            let response = client.get(url).bearer_auth(token).send().await?;
+            response.error_for_status_ref()?;
+            let body: serde_json::Value = response.json().await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        DaemonCommands::Wait {
+            job_id,
+            timeout_seconds,
+        } => {
+            let state_dir = daemon_http_config(config, 0).state_dir;
+            let endpoint = daemon::read_daemon_endpoint(&state_dir)
+                .context("daemon endpoint not found; is it running?")?;
+            let token = daemon::read_daemon_token(&state_dir)?;
+            let job = daemon::wait_for_job(
+                &endpoint,
+                &token,
+                &job_id,
+                std::time::Duration::from_secs(timeout_seconds),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&job)?);
         }
     }
     Ok(())
@@ -1702,6 +1999,27 @@ async fn run_app(cli: Cli) -> Result<()> {
                 println!("\n  [DRY RUN] No changes were made to the database.");
             }
             println!();
+        }
+        Commands::Daemon { daemon_command } => {
+            handle_daemon_command(daemon_command, &config).await?;
+        }
+        Commands::Serve {
+            host,
+            port,
+            token,
+            read_only,
+            tls_cert,
+            tls_key,
+            tls_self_signed,
+        } => {
+            let mut serve_config = mempalace_rs::serve::ServeConfig::new(config.clone())
+                .with_bind(host, port)
+                .read_only(read_only);
+            serve_config.token = token;
+            serve_config.tls_cert = tls_cert;
+            serve_config.tls_key = tls_key;
+            serve_config.tls_self_signed = tls_self_signed;
+            mempalace_rs::serve::run_serve(serve_config).await?;
         }
         Commands::Hook { .. } => {
             unreachable!("hook commands return before storage initialization")
