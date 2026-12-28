@@ -6,6 +6,7 @@
 //! `Embedder` trait.
 
 use anyhow::{Context, Result};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 /// Something that can turn text into a vector.
@@ -268,6 +269,67 @@ pub fn centroid(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
     Some(out)
 }
 
+/// Create or validate embedder identity rows in `palace_meta`.
+///
+/// This helper is intentionally independent of the vector-store internals so
+/// storage implementations can share one strict contract: the first writer
+/// records the model and vector width, and later opens fail clearly when the
+/// active embedder would write into an incompatible vector space.
+pub fn validate_palace_embedder_meta(
+    conn: &rusqlite::Connection,
+    model: &str,
+    dimensions: usize,
+) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS palace_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
+        rusqlite::params![model],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('dimensions', ?1)",
+        rusqlite::params![dimensions.to_string()],
+    )?;
+
+    let stored_dimensions: Option<String> = conn
+        .query_row(
+            "SELECT value FROM palace_meta WHERE key = 'dimensions'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(value) = stored_dimensions {
+        let recorded = value.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!("Palace metadata has invalid embedding dimensions '{value}'")
+        })?;
+        if recorded != dimensions {
+            anyhow::bail!(
+                "Embedding dimension mismatch: palace recorded {recorded}, active embedder produces {dimensions}. Rebuild the palace index before changing embedding models."
+            );
+        }
+    }
+
+    let stored_model: Option<String> = conn
+        .query_row(
+            "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(recorded) = stored_model {
+        if recorded != model {
+            anyhow::bail!(
+                "Embedding model mismatch: palace recorded '{recorded}', active embedder is '{model}'. Rebuild the palace index before changing embedding models."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Set the active embedder model for the palace.
 ///
 /// This is a placeholder that writes the model name to a small JSON file in the
@@ -453,5 +515,36 @@ mod tests {
         assert!(path.exists());
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("all-MiniLM-L6-v2"));
+    }
+
+    #[test]
+    fn test_validate_palace_embedder_meta_records_and_accepts_same_model() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        validate_palace_embedder_meta(&conn, "AllMiniLML6V2", 384).unwrap();
+        validate_palace_embedder_meta(&conn, "AllMiniLML6V2", 384).unwrap();
+        let model: String = conn
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, "AllMiniLML6V2");
+    }
+
+    #[test]
+    fn test_validate_palace_embedder_meta_rejects_dimension_mismatch() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        validate_palace_embedder_meta(&conn, "AllMiniLML6V2", 384).unwrap();
+        let err = validate_palace_embedder_meta(&conn, "AllMiniLML6V2", 768).unwrap_err();
+        assert!(err.to_string().contains("dimension mismatch"));
+    }
+
+    #[test]
+    fn test_validate_palace_embedder_meta_rejects_model_mismatch() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        validate_palace_embedder_meta(&conn, "AllMiniLML6V2", 384).unwrap();
+        let err = validate_palace_embedder_meta(&conn, "AllMpnetBaseV2", 384).unwrap_err();
+        assert!(err.to_string().contains("model mismatch"));
     }
 }

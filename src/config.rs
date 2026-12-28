@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PALACE_PATH: &str = "~/.mempalace/palace";
 pub const DEFAULT_COLLECTION_NAME: &str = "mempalace_drawers";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "minilm";
+pub const DEFAULT_FASTEMBED_MODEL: &str = "AllMiniLML6V2";
+pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = 384;
 
 pub fn default_topic_wings() -> Vec<String> {
     vec![
@@ -122,6 +125,50 @@ pub struct MempalaceConfig {
     pub topic_wings: Vec<String>,
     pub hall_keywords: HashMap<String, Vec<String>>,
     pub people_map: HashMap<String, String>,
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub embedding_api_url: Option<String>,
+    #[serde(skip)]
+    pub embedding_api_key: Option<String>,
+    #[serde(default)]
+    pub embedding_api_model: Option<String>,
+    #[serde(default = "default_embedding_device")]
+    pub embedding_device: String,
+    #[serde(default = "default_embedding_threads")]
+    pub embedding_threads: usize,
+    #[serde(default = "default_embedding_batch_size")]
+    pub embedding_batch_size: usize,
+    #[serde(default = "default_embedding_timeout_seconds")]
+    pub embedding_timeout_seconds: u64,
+    #[serde(default = "default_embedding_dimensions")]
+    pub embedding_dimensions: usize,
+    #[serde(default = "default_search_results")]
+    pub search_results: usize,
+    #[serde(default = "default_hybrid_vector_weight")]
+    pub hybrid_vector_weight: f32,
+    #[serde(default = "default_hybrid_bm25_weight")]
+    pub hybrid_bm25_weight: f32,
+    #[serde(default = "default_hybrid_fusion")]
+    pub hybrid_fusion: String,
+    #[serde(default = "default_min_chunk_size")]
+    pub min_chunk_size: usize,
+    #[serde(default = "default_max_chunks_per_file")]
+    pub max_chunks_per_file: usize,
+    #[serde(default = "default_mine_timeout_hours")]
+    pub mine_timeout_hours: u64,
+    #[serde(default)]
+    pub mine_allowed_roots: Vec<String>,
+    #[serde(default = "default_diary_path")]
+    pub diary_path: String,
+    #[serde(default = "default_wing")]
+    pub default_wing: String,
+    #[serde(default = "default_entity_languages")]
+    pub entity_languages: Vec<String>,
+    #[serde(default = "default_hooks_auto_save")]
+    pub hooks_auto_save: bool,
+    #[serde(default = "default_max_backups")]
+    pub max_backups: usize,
     #[serde(default = "default_write_routing_policy")]
     pub write_routing_policy: crate::write_routing::WriteRoutingPolicy,
     #[serde(default = "default_chunk_size")]
@@ -135,6 +182,84 @@ pub struct MempalaceConfig {
     pub emotions_path: Option<PathBuf>,
 }
 
+fn default_embedding_model() -> String {
+    DEFAULT_EMBEDDING_MODEL.into()
+}
+
+fn default_embedding_device() -> String {
+    "auto".into()
+}
+
+fn default_embedding_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .unwrap_or(1)
+}
+
+fn default_embedding_batch_size() -> usize {
+    64
+}
+
+fn default_embedding_timeout_seconds() -> u64 {
+    120
+}
+
+fn default_embedding_dimensions() -> usize {
+    DEFAULT_EMBEDDING_DIMENSIONS
+}
+
+fn default_search_results() -> usize {
+    5
+}
+
+fn default_hybrid_vector_weight() -> f32 {
+    0.6
+}
+
+fn default_hybrid_bm25_weight() -> f32 {
+    0.4
+}
+
+fn default_hybrid_fusion() -> String {
+    "rrf".into()
+}
+
+fn default_min_chunk_size() -> usize {
+    50
+}
+
+fn default_max_chunks_per_file() -> usize {
+    1000
+}
+
+fn default_mine_timeout_hours() -> u64 {
+    6
+}
+
+fn default_diary_path() -> String {
+    PathBuf::from(home_dir())
+        .join(".mempalace")
+        .join("diary.db")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_wing() -> String {
+    "default".into()
+}
+
+fn default_entity_languages() -> Vec<String> {
+    vec!["en".into()]
+}
+
+fn default_hooks_auto_save() -> bool {
+    true
+}
+
+fn default_max_backups() -> usize {
+    10
+}
+
 fn default_write_routing_policy() -> crate::write_routing::WriteRoutingPolicy {
     crate::write_routing::WriteRoutingPolicy::Direct
 }
@@ -145,61 +270,6 @@ fn default_chunk_size() -> usize {
 
 fn default_chunk_overlap() -> usize {
     100
-}
-
-/// Returns the current user's home directory, checking `HOME` first (Unix)
-/// and falling back to `USERPROFILE` (Windows) before defaulting to `"."` .
-pub fn home_dir() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into())
-}
-
-/// Expand a leading `~`, `~/`, or `~\` in a path string using the home directory.
-/// Paths that do not start with `~` are returned unchanged.
-pub fn expand_tilde(path: &str) -> String {
-    if path == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        let mut pb = PathBuf::from(home_dir());
-        for component in rest.split(['/', '\\']).filter(|c| !c.is_empty()) {
-            pb.push(component);
-        }
-        return pb.to_string_lossy().into_owned();
-    }
-    path.to_string()
-}
-
-/// Returns the default MemPalace configuration directory.
-///
-/// Precedence:
-/// 1. `MEMPALACE_CONFIG_DIR` (if set and non-empty, with `~` expansion)
-/// 2. `$XDG_CONFIG_HOME/mempalace` (if `XDG_CONFIG_HOME` is set and non-empty,
-///    used when it already exists or when legacy `~/.mempalace` does not exist)
-/// 3. `~/.mempalace` (legacy default)
-pub fn default_config_dir() -> PathBuf {
-    let home = home_dir();
-    let legacy_dir = PathBuf::from(&home).join(".mempalace");
-
-    if let Ok(val) = std::env::var("MEMPALACE_CONFIG_DIR") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(expand_tilde(trimmed));
-        }
-    }
-
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            let xdg_dir = PathBuf::from(expand_tilde(trimmed)).join("mempalace");
-            if xdg_dir.exists() || !legacy_dir.exists() {
-                return xdg_dir;
-            }
-        }
-    }
-
-    legacy_dir
 }
 
 fn default_palace_path_for(config_dir: &Path, home: &str) -> String {
@@ -230,7 +300,7 @@ fn is_db_extension(path: &Path) -> bool {
 impl Default for MempalaceConfig {
     fn default() -> Self {
         let home = home_dir();
-        let config_dir = default_config_dir();
+        let config_dir = resolve_config_dir();
         let palace_path = default_palace_path_for(&config_dir, &home);
 
         let mut config = Self {
@@ -240,6 +310,28 @@ impl Default for MempalaceConfig {
             topic_wings: default_topic_wings(),
             hall_keywords: default_hall_keywords(),
             people_map: HashMap::new(),
+            embedding_model: default_embedding_model(),
+            embedding_api_url: None,
+            embedding_api_key: None,
+            embedding_api_model: None,
+            embedding_device: default_embedding_device(),
+            embedding_threads: default_embedding_threads(),
+            embedding_batch_size: default_embedding_batch_size(),
+            embedding_timeout_seconds: default_embedding_timeout_seconds(),
+            embedding_dimensions: default_embedding_dimensions(),
+            search_results: default_search_results(),
+            hybrid_vector_weight: default_hybrid_vector_weight(),
+            hybrid_bm25_weight: default_hybrid_bm25_weight(),
+            hybrid_fusion: default_hybrid_fusion(),
+            min_chunk_size: default_min_chunk_size(),
+            max_chunks_per_file: default_max_chunks_per_file(),
+            mine_timeout_hours: default_mine_timeout_hours(),
+            mine_allowed_roots: Vec::new(),
+            diary_path: default_diary_path(),
+            default_wing: default_wing(),
+            entity_languages: default_entity_languages(),
+            hooks_auto_save: default_hooks_auto_save(),
+            max_backups: default_max_backups(),
             write_routing_policy: crate::write_routing::WriteRoutingPolicy::Direct,
             chunk_size: 800,
             chunk_overlap: 100,
@@ -252,10 +344,110 @@ impl Default for MempalaceConfig {
     }
 }
 
+/// Returns the current user's home directory, checking `HOME` first (Unix)
+/// and falling back to `USERPROFILE` (Windows) before defaulting to `"."` .
+pub fn home_dir() -> String {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into())
+}
+
+/// Expand a leading `~`, `~/`, or `~\` in a path string using the home directory.
+/// Paths that do not start with `~` are returned unchanged.
+pub fn expand_tilde(path: &str) -> String {
+    if path == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        let mut pb = PathBuf::from(home_dir());
+        for component in rest.split(['/', '\\']).filter(|c| !c.is_empty()) {
+            pb.push(component);
+        }
+        return pb.to_string_lossy().into_owned();
+    }
+    path.to_string()
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_env_bool(name: &str) -> Option<bool> {
+    env_non_empty(name).and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    })
+}
+
+fn parse_env_usize(name: &str) -> Option<usize> {
+    env_non_empty(name).and_then(|v| v.parse::<usize>().ok())
+}
+
+fn parse_env_u64(name: &str) -> Option<u64> {
+    env_non_empty(name).and_then(|v| v.parse::<u64>().ok())
+}
+
+fn parse_env_f32(name: &str) -> Option<f32> {
+    env_non_empty(name)
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn parse_env_list(name: &str) -> Option<Vec<String>> {
+    env_non_empty(name).map(|v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+}
+
+fn first_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| env_non_empty(name))
+}
+
+/// Resolve the configuration directory using upstream's XDG-compatible order:
+/// explicit `MEMPALACE_CONFIG_DIR`, an existing legacy install in
+/// `~/.mempalace`, absolute `XDG_CONFIG_HOME/mempalace`, then
+/// `~/.config/mempalace`.
+pub fn resolve_config_dir() -> PathBuf {
+    if let Some(dir) = env_non_empty("MEMPALACE_CONFIG_DIR") {
+        return PathBuf::from(expand_tilde(&dir));
+    }
+
+    let legacy = PathBuf::from(home_dir()).join(".mempalace");
+    let has_legacy_install = legacy.is_dir()
+        && (legacy.join("config.json").is_file()
+            || legacy.join("people_map.json").is_file()
+            || legacy.join("palace").join("chroma.sqlite3").is_file());
+    if has_legacy_install {
+        return legacy;
+    }
+
+    if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
+        let xdg_path = PathBuf::from(expand_tilde(&xdg));
+        if xdg_path.is_absolute() {
+            return xdg_path.join("mempalace");
+        }
+    }
+
+    PathBuf::from(home_dir()).join(".config").join("mempalace")
+}
+
+/// Backwards-compatible name for the XDG-aware configuration resolver.
+pub fn default_config_dir() -> PathBuf {
+    resolve_config_dir()
+}
+
 impl MempalaceConfig {
     pub fn new(config_dir: Option<PathBuf>) -> Self {
         let home = home_dir();
-        let dir = config_dir.unwrap_or_else(default_config_dir);
+        let dir = config_dir.unwrap_or_else(resolve_config_dir);
         let palace_path = default_palace_path_for(&dir, &home);
 
         let mut config = Self {
@@ -265,6 +457,28 @@ impl MempalaceConfig {
             topic_wings: default_topic_wings(),
             hall_keywords: default_hall_keywords(),
             people_map: HashMap::new(),
+            embedding_model: default_embedding_model(),
+            embedding_api_url: None,
+            embedding_api_key: None,
+            embedding_api_model: None,
+            embedding_device: default_embedding_device(),
+            embedding_threads: default_embedding_threads(),
+            embedding_batch_size: default_embedding_batch_size(),
+            embedding_timeout_seconds: default_embedding_timeout_seconds(),
+            embedding_dimensions: default_embedding_dimensions(),
+            search_results: default_search_results(),
+            hybrid_vector_weight: default_hybrid_vector_weight(),
+            hybrid_bm25_weight: default_hybrid_bm25_weight(),
+            hybrid_fusion: default_hybrid_fusion(),
+            min_chunk_size: default_min_chunk_size(),
+            max_chunks_per_file: default_max_chunks_per_file(),
+            mine_timeout_hours: default_mine_timeout_hours(),
+            mine_allowed_roots: Vec::new(),
+            diary_path: default_diary_path(),
+            default_wing: default_wing(),
+            entity_languages: default_entity_languages(),
+            hooks_auto_save: default_hooks_auto_save(),
+            max_backups: default_max_backups(),
             write_routing_policy: crate::write_routing::WriteRoutingPolicy::Direct,
             chunk_size: 800,
             chunk_overlap: 100,
@@ -447,6 +661,43 @@ impl MempalaceConfig {
         Ok(())
     }
 
+    /// True when the configured embedding model selects the OpenAI-compatible
+    /// HTTP provider rather than a local fastembed model.
+    pub fn uses_openai_compat_embedder(&self) -> bool {
+        matches!(
+            self.embedding_model.trim().to_ascii_lowercase().as_str(),
+            "openai-compat" | "openai"
+        )
+    }
+
+    /// The local fastembed model identifier implied by `embedding_model`.
+    /// Upstream's `minilm` and `embeddinggemma` aliases are normalized to the
+    /// concrete fastembed variants; unknown values are returned unchanged so
+    /// the factory can produce a precise error.
+    pub fn fastembed_model_name(&self) -> String {
+        match self.embedding_model.trim().to_ascii_lowercase().as_str() {
+            "" | "minilm" => DEFAULT_FASTEMBED_MODEL.into(),
+            "embeddinggemma" => "EmbeddingGemma300M".into(),
+            other => other.into(),
+        }
+    }
+
+    /// Connection settings for the OpenAI-compatible provider. This is pure
+    /// configuration resolution: no network I/O occurs here.
+    pub fn openai_compat_settings(&self) -> Option<crate::embedder_openai::OpenAiCompatSettings> {
+        if !self.uses_openai_compat_embedder() {
+            return None;
+        }
+        Some(crate::embedder_openai::OpenAiCompatSettings {
+            base_url: self.embedding_api_url.clone().unwrap_or_default(),
+            model: self.embedding_api_model.clone().unwrap_or_default(),
+            api_key: self.embedding_api_key.clone(),
+            timeout_seconds: self.embedding_timeout_seconds,
+            batch_size: self.embedding_batch_size,
+            dimensions: self.embedding_dimensions,
+        })
+    }
+
     pub fn validate_chunk_config(&self) -> (usize, usize) {
         let size = if self.chunk_size == 0 {
             800
@@ -493,6 +744,128 @@ impl MempalaceConfig {
                         self.chunk_overlap = co as usize;
                     }
 
+                    if let Some(value) = file_config.get("embedding_model").and_then(|v| v.as_str())
+                    {
+                        self.embedding_model = value.trim().to_string();
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_api_url")
+                        .and_then(|v| v.as_str())
+                    {
+                        self.embedding_api_url = Some(value.trim().to_string());
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_api_key")
+                        .and_then(|v| v.as_str())
+                    {
+                        self.embedding_api_key = Some(value.to_string());
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_api_model")
+                        .and_then(|v| v.as_str())
+                    {
+                        self.embedding_api_model = Some(value.trim().to_string());
+                    }
+                    if let Some(value) =
+                        file_config.get("embedding_device").and_then(|v| v.as_str())
+                    {
+                        self.embedding_device = value.trim().to_ascii_lowercase();
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_threads")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.embedding_threads = value as usize;
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_batch_size")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.embedding_batch_size = value as usize;
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_timeout_seconds")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.embedding_timeout_seconds = value;
+                    }
+                    if let Some(value) = file_config
+                        .get("embedding_dimensions")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.embedding_dimensions = value as usize;
+                    }
+                    if let Some(value) = file_config.get("search_results").and_then(|v| v.as_u64())
+                    {
+                        self.search_results = value as usize;
+                    }
+                    if let Some(value) = file_config
+                        .get("hybrid_vector_weight")
+                        .and_then(|v| v.as_f64())
+                    {
+                        self.hybrid_vector_weight = value as f32;
+                    }
+                    if let Some(value) = file_config
+                        .get("hybrid_bm25_weight")
+                        .and_then(|v| v.as_f64())
+                    {
+                        self.hybrid_bm25_weight = value as f32;
+                    }
+                    if let Some(value) = file_config.get("hybrid_fusion").and_then(|v| v.as_str()) {
+                        self.hybrid_fusion = value.trim().to_string();
+                    }
+                    if let Some(value) = file_config.get("min_chunk_size").and_then(|v| v.as_u64())
+                    {
+                        self.min_chunk_size = value as usize;
+                    }
+                    if let Some(value) = file_config
+                        .get("max_chunks_per_file")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.max_chunks_per_file = value as usize;
+                    }
+                    if let Some(value) = file_config
+                        .get("mine_timeout_hours")
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.mine_timeout_hours = value;
+                    }
+                    if let Some(values) = file_config
+                        .get("mine_allowed_roots")
+                        .and_then(|v| v.as_array())
+                    {
+                        self.mine_allowed_roots = values
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect();
+                    }
+                    if let Some(value) = file_config.get("diary_path").and_then(|v| v.as_str()) {
+                        self.diary_path = expand_tilde(value);
+                    }
+                    if let Some(value) = file_config.get("default_wing").and_then(|v| v.as_str()) {
+                        self.default_wing = value.trim().to_string();
+                    }
+                    if let Some(values) = file_config
+                        .get("entity_languages")
+                        .and_then(|v| v.as_array())
+                    {
+                        self.entity_languages = values
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect();
+                    }
+                    if let Some(value) = file_config
+                        .get("hooks")
+                        .and_then(|v| v.get("auto_save"))
+                        .and_then(|v| v.as_bool())
+                    {
+                        self.hooks_auto_save = value;
+                    }
+                    if let Some(value) = file_config.get("max_backups").and_then(|v| v.as_u64()) {
+                        self.max_backups = value as usize;
+                    }
                     if let Some(wings) = file_config.get("topic_wings").and_then(|v| v.as_array()) {
                         self.topic_wings = wings
                             .iter()
@@ -542,33 +915,129 @@ impl MempalaceConfig {
     }
 
     fn apply_env_overrides(&mut self) {
-        if let Ok(val) =
-            std::env::var("MEMPALACE_PALACE_PATH").or_else(|_| std::env::var("MEMPAL_PALACE_PATH"))
+        if let Some(val) = first_env(&[
+            "MEMPALACE_PALACE_PATH",
+            "MEMPALACE_PALACE",
+            "MEMPAL_PALACE_PATH",
+        ]) {
+            self.palace_path = expand_tilde(&val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_COLLECTION_NAME"]) {
+            self.collection_name = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_EMBEDDER_MODEL", "MEMPALACE_EMBEDDING_MODEL"]) {
+            self.embedding_model = val.to_ascii_lowercase();
+        }
+        if let Some(val) =
+            first_env(&["MEMPALACE_EMBEDDER_BASE_URL", "MEMPALACE_EMBEDDING_API_URL"])
         {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                let expanded = expand_tilde(trimmed);
-                let path = PathBuf::from(&expanded);
-                if let Ok(canonical) = path.canonicalize() {
-                    if canonical.is_dir() || canonical.is_file() {
-                        self.palace_path = canonical.to_string_lossy().into_owned();
-                    }
-                } else {
-                    // Preserve nonexistent palace paths (new dir or new .db file) so
-                    // explicit env overrides never silently fall back to ~/.mempalace.
-                    self.palace_path = expanded;
+            self.embedding_api_url = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_EMBEDDER_API_KEY", "MEMPALACE_EMBEDDING_API_KEY"])
+        {
+            self.embedding_api_key = Some(val);
+        } else if let Some(path) = first_env(&[
+            "MEMPALACE_EMBEDDER_API_KEY_FILE",
+            "MEMPALACE_EMBEDDING_API_KEY_FILE",
+        ]) {
+            if let Ok(val) = fs::read_to_string(expand_tilde(&path)) {
+                let val = val.trim().to_string();
+                if !val.is_empty() {
+                    self.embedding_api_key = Some(val);
                 }
+            }
+        }
+        if let Some(val) = first_env(&[
+            "MEMPALACE_EMBEDDER_API_MODEL",
+            "MEMPALACE_EMBEDDING_API_MODEL",
+        ]) {
+            self.embedding_api_model = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_EMBEDDING_DEVICE"]) {
+            self.embedding_device = val.to_ascii_lowercase();
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_EMBEDDING_THREADS") {
+            self.embedding_threads = val;
+        }
+        if let Some(val) = first_env(&[
+            "MEMPALACE_EMBEDDER_BATCH_SIZE",
+            "MEMPALACE_EMBEDDING_BATCH_SIZE",
+        ])
+        .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.embedding_batch_size = val;
+        }
+        if let Some(val) = first_env(&[
+            "MEMPALACE_EMBEDDER_TIMEOUT_SECONDS",
+            "MEMPALACE_EMBEDDING_TIMEOUT_SECONDS",
+        ])
+        .and_then(|v| v.parse::<u64>().ok())
+        {
+            self.embedding_timeout_seconds = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_EMBEDDING_DIMENSIONS") {
+            self.embedding_dimensions = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_SEARCH_RESULTS", "MEMPALACE_SEARCH_LIMIT"])
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.search_results = val;
+        }
+        if let Some(val) = parse_env_f32("MEMPALACE_HYBRID_VECTOR_WEIGHT") {
+            self.hybrid_vector_weight = val;
+        }
+        if let Some(val) = parse_env_f32("MEMPALACE_HYBRID_BM25_WEIGHT") {
+            self.hybrid_bm25_weight = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_HYBRID_FUSION"]) {
+            self.hybrid_fusion = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_CHUNK_SIZE") {
+            self.chunk_size = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_CHUNK_OVERLAP") {
+            self.chunk_overlap = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_MIN_CHUNK_SIZE") {
+            self.min_chunk_size = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_MAX_CHUNKS_PER_FILE") {
+            self.max_chunks_per_file = val;
+        }
+        if let Some(val) = parse_env_u64("MEMPALACE_MINE_TIMEOUT_HOURS") {
+            self.mine_timeout_hours = val;
+        }
+        if let Some(values) = parse_env_list("MEMPALACE_MINE_ALLOWED_ROOTS") {
+            self.mine_allowed_roots = values;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_DIARY_PATH"]) {
+            self.diary_path = expand_tilde(&val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_WING"]) {
+            self.default_wing = val;
+        }
+        if let Some(values) = parse_env_list("MEMPALACE_ENTITY_LANGUAGES")
+            .or_else(|| parse_env_list("MEMPAL_ENTITY_LANGUAGES"))
+        {
+            self.entity_languages = values;
+        }
+        if let Some(val) = parse_env_bool("MEMPALACE_HOOKS_AUTO_SAVE") {
+            self.hooks_auto_save = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_MAX_BACKUPS") {
+            self.max_backups = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_WRITE_ROUTING", "MEMPALACE_CLI_WRITE_ROUTING"]) {
+            if let Ok(parsed) = std::str::FromStr::from_str(&val) {
+                self.write_routing_policy = parsed;
             }
         }
         // Phase 4: allow overriding emotions file path via env var
         if let Ok(val) = std::env::var("MEMPALACE_EMOTIONS_PATH") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                let path = PathBuf::from(expand_tilde(trimmed));
-                if let Ok(canonical) = path.canonicalize() {
-                    if canonical.is_file() {
-                        self.emotions_path = Some(canonical);
-                    }
+            let path = PathBuf::from(expand_tilde(&val));
+            if let Ok(canonical) = path.canonicalize() {
+                if canonical.is_file() {
+                    self.emotions_path = Some(canonical);
                 }
             }
         }

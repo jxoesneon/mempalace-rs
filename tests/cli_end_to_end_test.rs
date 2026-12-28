@@ -169,7 +169,7 @@ fn test_cli_p0_acceptance_end_to_end() {
     );
     assert_success(&init, "init --yes --auto-mine");
     assert!(project.join("mempalace.yaml").exists());
-    let config_dir = home.join(".mempalace");
+    let config_dir = home.join(".config").join("mempalace");
     assert!(config_dir.join("entity_registry.json").exists());
     assert!(config_dir.join("aaak_entities.md").exists());
     assert!(config_dir.join("critical_facts.md").exists());
