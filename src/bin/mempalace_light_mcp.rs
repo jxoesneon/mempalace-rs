@@ -249,7 +249,7 @@ fn temporal_bucket_key(value: &str, end: bool) -> String {
 impl LightMcpServer {
     fn new(config: MempalaceConfig, read_only: bool) -> Result<Self> {
         fs::create_dir_all(&config.config_dir)?;
-        let kg_path = config.config_dir.join("knowledge.db");
+        let kg_path = config.knowledge_db_path();
         let kg = KnowledgeGraph::new(kg_path.to_str().unwrap_or("knowledge.db"))?;
         Ok(Self {
             searcher: Searcher::new(config.clone()),
@@ -307,7 +307,7 @@ impl LightMcpServer {
     fn sqlite_taxonomy(&self) -> (u64, Map<String, Value>, Map<String, Value>) {
         let mut wings = Map::new();
         let mut rooms = Map::new();
-        let db_path = self.config.config_dir.join("vectors.db");
+        let db_path = self.config.vectors_db_path();
         if !db_path.exists() {
             return (0, wings, rooms);
         }
@@ -381,7 +381,7 @@ impl LightMcpServer {
 
     fn sqlite_wing_rooms(&self) -> Map<String, Value> {
         let mut taxonomy = Map::new();
-        let db_path = self.config.config_dir.join("vectors.db");
+        let db_path = self.config.vectors_db_path();
         if !db_path.exists() {
             return taxonomy;
         }
@@ -759,15 +759,15 @@ impl LightMcpServer {
     }
 
     fn events_path(&self) -> PathBuf {
-        self.config.config_dir.join("coordinate_events.jsonl")
+        self.config.palace_dir().join("coordinate_events.jsonl")
     }
 
     fn artifacts_path(&self) -> PathBuf {
-        self.config.config_dir.join("coordinate_artifacts.jsonl")
+        self.config.palace_dir().join("coordinate_artifacts.jsonl")
     }
 
     fn append_jsonl(&self, path: PathBuf, value: &Value) -> Result<()> {
-        fs::create_dir_all(&self.config.config_dir)?;
+        fs::create_dir_all(self.config.palace_dir())?;
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -1492,9 +1492,6 @@ async fn main() -> Result<()> {
         config.collection_name = collection;
     }
     if let Some(palace) = args.palace {
-        // In this Rust storage engine ``config_dir`` is the palace database
-        // directory; upstream's ``--palace`` names that same user-facing path.
-        config.config_dir = palace.clone();
         config.palace_path = palace.to_string_lossy().into_owned();
     }
     let server = LightMcpServer::new(config, args.read_only)?;
