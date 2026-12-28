@@ -1,7 +1,7 @@
 use chrono::{Local, TimeZone};
 use mempalace_rs::config::MempalaceConfig;
-use mempalace_rs::searcher::lexical_search::{HybridFusion, SearchOptions, SearchStrategy};
 use mempalace_rs::searcher::Searcher;
+use mempalace_rs::searcher::{HybridFusion, SearchOptions, SearchStrategy};
 use mempalace_rs::vector_storage::VectorStorage;
 use rusqlite::{params, Connection};
 use std::path::Path;

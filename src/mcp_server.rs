@@ -30,8 +30,8 @@ use crate::dialect::Dialect;
 use crate::diary;
 use crate::knowledge_graph::KnowledgeGraph;
 use crate::palace_graph::PalaceGraph;
-use crate::searcher::lexical_search::{SearchOptions, SearchStrategy};
 use crate::searcher::Searcher;
+use crate::searcher::{SearchOptions, SearchStrategy};
 use crate::vector_storage::VectorStorage;
 
 /// Supported MCP protocol versions, ordered newest-first for negotiation.

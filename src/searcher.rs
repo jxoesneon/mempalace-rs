@@ -1,9 +1,8 @@
 #[path = "lexical_search.rs"]
-pub mod lexical_search;
+mod lexical_search;
 
-use self::lexical_search::{
-    lexical_search, merge_union_hits, HybridHit, LexicalHit, SearchOptions, SearchStrategy,
-};
+use self::lexical_search::{lexical_search, merge_union_hits, HybridHit, LexicalHit};
+pub use self::lexical_search::{HybridFusion, SearchOptions, SearchStrategy};
 use crate::config::MempalaceConfig;
 use crate::storage::MemoryStack;
 use crate::vector_storage::{MemoryRecord, SearchFilters, VectorStorage};
