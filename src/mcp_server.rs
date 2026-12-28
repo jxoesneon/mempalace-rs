@@ -2538,9 +2538,6 @@ impl McpServer {
                 }
 
                 store.delete_memory(id)?;
-                if store.index.contains(id as u64) {
-                    let _ = store.index.remove(id as u64);
-                }
                 deleted += 1;
                 deleted_ids.push(id.to_string());
                 results.push(json!({
@@ -2664,9 +2661,6 @@ impl McpServer {
             for (id, protected) in &matched_ids {
                 if !protected {
                     store.delete_memory(*id)?;
-                    if store.index.contains(*id as u64) {
-                        let _ = store.index.remove(*id as u64);
-                    }
                     deleted += 1;
                 }
             }

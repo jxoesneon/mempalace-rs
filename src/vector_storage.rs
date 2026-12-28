@@ -453,11 +453,13 @@ impl VectorStorage {
         self.vector_backend().len()
     }
 
-    fn vector_search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
+    /// Search nearest vector keys through the selected backend.
+    pub fn vector_search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
         self.vector_backend().search(query, limit)
     }
 
-    fn vector_filtered_search(
+    /// Search only the supplied vector keys through the selected backend.
+    pub fn vector_filtered_search(
         &self,
         query: &[f32],
         limit: usize,
@@ -465,6 +467,39 @@ impl VectorStorage {
     ) -> Result<Vec<VectorHit>> {
         self.vector_backend()
             .filtered_search(query, limit, allowed_keys)
+    }
+
+    /// Re-embed every memory row into the selected vector backend.
+    /// Usearch receives a fresh compatibility HNSW index; service and exact
+    /// backends use their upsert contract.
+    pub fn rebuild_vectors(&mut self) -> Result<usize> {
+        let rows = {
+            let mut stmt = self.db.prepare("SELECT id, text_content FROM memories")?;
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        if self.vector_backend_kind == VectorBackendKind::Usearch {
+            let new_index = build_index()?;
+            let mut count = 0;
+            for (id, text) in rows {
+                let vector = self.embed_single(&text)?;
+                VectorBackend::add(&new_index, id as u64, &vector)?;
+                count += 1;
+            }
+            self.index = new_index;
+            return Ok(count);
+        }
+
+        let mut count = 0;
+        for (id, text) in rows {
+            let vector = self.embed_single(&text)?;
+            self.upsert_vector(id as u64, &vector)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn add_memory(
