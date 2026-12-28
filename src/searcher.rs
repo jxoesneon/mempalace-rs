@@ -294,14 +294,22 @@ impl Searcher {
                     admitted_lexical.push(hit);
                 }
 
-                Ok(merge_union_hits(
+                let mut merged = merge_union_hits(
                     vector_records,
                     admitted_lexical,
                     &lexical_distances,
                     query,
                     options.fusion,
                     n_results,
-                ))
+                );
+                if cutoff.is_some() {
+                    for hit in &mut merged {
+                        if hit.vector_distance.is_none() && hit.bm25_score.is_some() {
+                            hit.fallback_reason = Some("distance_unavailable".to_string());
+                        }
+                    }
+                }
+                Ok(merged)
             }
         }
     }
@@ -443,6 +451,7 @@ impl Searcher {
                     "bm25_score": hit.bm25_score,
                     "fused_score": hit.fused_score,
                     "matched_via": hit.matched_via.clone(),
+                    "fallback_reason": hit.fallback_reason.clone(),
                     "match_type": hit.matched_via.clone(),
                 })
             })

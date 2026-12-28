@@ -400,6 +400,7 @@ pub struct HybridHit {
     pub bm25_score: Option<f32>,
     pub fused_score: f32,
     pub matched_via: String,
+    pub fallback_reason: Option<String>,
     pub drawer_id: Option<i64>,
 }
 
@@ -412,7 +413,8 @@ impl HybridHit {
             vector_distance: Some(distance),
             bm25_score: None,
             fused_score: fused,
-            matched_via: "vector".to_string(),
+            matched_via: "drawer".to_string(),
+            fallback_reason: None,
             drawer_id: None,
         }
     }
@@ -424,7 +426,8 @@ impl HybridHit {
             vector_distance: None,
             bm25_score: Some(bm25),
             fused_score: bm25,
-            matched_via: "fts5".to_string(),
+            matched_via: "bm25_sqlite".to_string(),
+            fallback_reason: None,
             drawer_id: hit.drawer_id,
         }
     }
@@ -455,7 +458,6 @@ pub fn merge_union_hits(
             let existing = &mut hits[position];
             existing.bm25_score = Some(lexical.bm25_score);
             existing.drawer_id = lexical.drawer_id;
-            existing.matched_via = "vector+fts5".to_string();
         } else {
             positions.insert(id, hits.len());
             let mut hit = HybridHit::from_lexical(lexical);
