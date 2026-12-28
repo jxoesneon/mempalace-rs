@@ -983,8 +983,14 @@ async fn run_app(cli: Cli) -> Result<()> {
                     .await?;
                 }
                 "project" | "projects" => {
+                    let configured_wing = wing.or_else(|| {
+                        room_detector_local::load_room_config(Path::new(&dir))
+                            .ok()
+                            .flatten()
+                            .and_then(|room_config| room_config.wing)
+                    });
                     let options = mempalace_rs::miner::ProjectMineOptions {
-                        wing_override: wing,
+                        wing_override: configured_wing,
                         no_gitignore,
                         include_ignored,
                         agent,
@@ -1090,8 +1096,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             storage.compress_drawers(&config, wing).await?;
         }
         Commands::Wakeup { wing } => {
-            let searcher = Searcher::new(config.clone());
-            let result = searcher.wake_up(wing).await?;
+            let result = mempalace_rs::layers::wake_up_context(&config, wing.as_deref())?;
             println!("{}", result);
         }
         Commands::Split { dir } => {
