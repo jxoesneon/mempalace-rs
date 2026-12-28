@@ -80,7 +80,7 @@ pub fn load_peers(palace_path: &Path) -> Result<Vec<MeshPeer>> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|token_file| !token_file.is_empty())
-            .map(|token_file| palace_path.join(token_file));
+            .map(|token_file| palace_path.join(crate::config::expand_tilde(token_file)));
         if token.is_some() && token_file.is_some() {
             return Err(anyhow!(
                 "{}: peer {url:?} sets both 'token' and 'token_file'",
@@ -110,7 +110,13 @@ pub fn peer_token(peer: &MeshPeer) -> Result<String> {
     if let Some(path) = &peer.token_file {
         let token = fs::read_to_string(path)
             .with_context(|| format!("read token_file {}", path.display()))?;
-        return Ok(token.trim().to_string());
+        let token = token
+            .trim_end_matches(|ch| ch == '\r' || ch == '\n')
+            .to_string();
+        if token.trim().is_empty() {
+            return Err(anyhow!("token_file {} is empty", path.display()));
+        }
+        return Ok(token);
     }
     Ok(peer.token.clone().unwrap_or_default())
 }

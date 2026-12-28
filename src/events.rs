@@ -346,6 +346,7 @@ impl Logstream {
             None => get_replica_id(parent)?,
         };
         let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(
             "
