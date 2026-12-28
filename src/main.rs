@@ -31,6 +31,40 @@ fn default_backup_dir(config: &MempalaceConfig) -> PathBuf {
     config.config_dir.join("backups")
 }
 
+fn normalize_wing_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut in_invalid_run = false;
+    for c in name.to_lowercase().chars() {
+        let c = if c == ' ' || c == '-' { '_' } else { c };
+        if c.is_alphanumeric() || matches!(c, '_' | '.' | '\'') {
+            slug.push(c);
+            in_invalid_run = false;
+        } else if !in_invalid_run {
+            slug.push('_');
+            in_invalid_run = true;
+        }
+    }
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
+    }
+    slug.chars()
+        .take(120)
+        .collect::<String>()
+        .trim_matches(|c| c == '_' || c == '.' || c == '\'')
+        .to_string()
+}
+
+fn fallback_project_wing(dir: &str) -> String {
+    let path = Path::new(dir);
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(normalize_wing_name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "general".to_string())
+}
+
 #[derive(Parser)]
 #[command(
     name = "mempalace",
@@ -435,9 +469,9 @@ async fn handle_init(
     let fallback_wing = canonical_dir
         .file_name()
         .and_then(|n| n.to_str())
+        .map(normalize_wing_name)
         .filter(|s| !s.is_empty())
-        .unwrap_or("general")
-        .to_string();
+        .unwrap_or_else(|| "general".to_string());
     let existing_room_cfg = room_detector_local::load_room_config(&canonical_dir)?;
     let wing_name = existing_room_cfg
         .as_ref()
@@ -983,8 +1017,16 @@ async fn run_app(cli: Cli) -> Result<()> {
                     .await?;
                 }
                 "project" | "projects" => {
+                    let configured_wing = wing
+                        .or_else(|| {
+                            room_detector_local::load_room_config(Path::new(&dir))
+                                .ok()
+                                .flatten()
+                                .and_then(|room_config| room_config.wing)
+                        })
+                        .or_else(|| Some(fallback_project_wing(&dir)));
                     let options = mempalace_rs::miner::ProjectMineOptions {
-                        wing_override: wing,
+                        wing_override: configured_wing,
                         no_gitignore,
                         include_ignored,
                         agent,
@@ -1061,9 +1103,9 @@ async fn run_app(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            if do_backup && config.config_dir.exists() {
+            if do_backup && config.palace_dir().exists() {
                 let report = backups::create_backup(
-                    &config.config_dir,
+                    config.palace_dir(),
                     &bdir,
                     Some(backups::DEFAULT_MAX_BACKUPS),
                 )?;
@@ -1090,8 +1132,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             storage.compress_drawers(&config, wing).await?;
         }
         Commands::Wakeup { wing } => {
-            let searcher = Searcher::new(config.clone());
-            let result = searcher.wake_up(wing).await?;
+            let result = mempalace_rs::layers::wake_up_context(&config, wing.as_deref())?;
             println!("{}", result);
         }
         Commands::Split { dir } => {
@@ -1420,5 +1461,15 @@ mod tests {
         assert!(Cli::try_parse_from(["mempalace", "hallways", "build", "--wing", "w"]).is_ok());
         assert!(Cli::try_parse_from(["mempalace", "instructions", "search", "foo"]).is_ok());
         assert!(Cli::try_parse_from(["mempalace", "instructions", "use", "foo"]).is_ok());
+    }
+
+    #[test]
+    fn test_project_wing_fallback_normalizes_directory_name() {
+        assert_eq!(normalize_wing_name("My-Project Name"), "my_project_name");
+        assert_eq!(normalize_wing_name("my..app"), "my.app");
+        assert_eq!(normalize_wing_name("o'brien"), "o'brien");
+        assert_eq!(normalize_wing_name("C++ Tool"), "c__tool");
+        assert_eq!(normalize_wing_name("+project"), "project");
+        assert_eq!(fallback_project_wing("/"), "general");
     }
 }

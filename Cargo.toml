@@ -75,6 +75,18 @@ harness = false
 name = "download-model"
 path = "src/bin/download_model.rs"
 
+[[bin]]
+name = "mempalace-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "mempalace"
+path = "src/main.rs"
+
+[[bin]]
+name = "mempalace-mcp"
+path = "src/bin/mempalace_mcp.rs"
+
 # NOTE: the former [patch.crates-io] core2 workaround was removed —
 # bitstream-io 4.10.0 replaced core2 with no_std_io2, so the yanked
 # core2 dependency is no longer in the crate graph.
