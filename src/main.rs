@@ -27,27 +27,6 @@ use std::str::FromStr;
 
 const VECTOR_DIMS: usize = 384;
 
-fn vectors_db_path(config: &MempalaceConfig) -> PathBuf {
-    config.config_dir.join("vectors.db")
-}
-
-fn vectors_index_path(config: &MempalaceConfig) -> PathBuf {
-    config.config_dir.join("vectors.usearch")
-}
-
-fn palace_db_path(config: &MempalaceConfig) -> PathBuf {
-    let p_path = Path::new(&config.palace_path);
-    if p_path.is_dir() {
-        p_path.join("palace.db")
-    } else {
-        p_path.to_path_buf()
-    }
-}
-
-fn knowledge_db_path(config: &MempalaceConfig) -> PathBuf {
-    config.config_dir.join("knowledge.db")
-}
-
 fn default_backup_dir(config: &MempalaceConfig) -> PathBuf {
     config.config_dir.join("backups")
 }
@@ -105,7 +84,7 @@ enum Commands {
         no_gitignore: bool,
         #[arg(
             long,
-            help = "Include ignored files (currently disables .gitignore filtering for this run)"
+            help = "Include gitignored and hidden files (and skip default dir exclusions)"
         )]
         include_ignored: bool,
         #[arg(short, long, help = "Override the author metadata")]
@@ -226,7 +205,7 @@ enum Commands {
         merge_from: Option<PathBuf>,
         #[arg(
             long,
-            help = "Destination palace directory for merge mode (defaults to config_dir)"
+            help = "Destination palace directory for merge mode (defaults to palace_dir)"
         )]
         dest: Option<PathBuf>,
         #[arg(long, help = "One-way merge (source -> dest) in merge mode")]
@@ -397,8 +376,7 @@ pub enum BenchCommands {
 }
 
 fn open_storage(config: &MempalaceConfig) -> Result<Storage> {
-    let db_path = palace_db_path(config);
-    Storage::new(db_path.to_str().unwrap_or("palace.db")).map_err(Into::into)
+    Storage::open_for_config(config).map_err(Into::into)
 }
 
 fn apply_lang_flag(lang: Option<&str>) -> Option<Locale> {
@@ -570,9 +548,9 @@ async fn handle_init(
 }
 
 fn handle_repair_status(config: &MempalaceConfig, json: bool) -> Result<()> {
-    let db_path = vectors_db_path(config);
-    let idx_path = vectors_index_path(config);
-    let palace_path = palace_db_path(config);
+    let db_path = config.vectors_db_path();
+    let idx_path = config.vectors_index_path();
+    let palace_path = config.palace_db_path();
 
     let sqlite_exists = db_path.exists();
     let index_exists = idx_path.exists();
@@ -696,9 +674,9 @@ fn handle_repair_status(config: &MempalaceConfig, json: bool) -> Result<()> {
 
 fn handle_integrity_check(config: &MempalaceConfig, _force: bool, json: bool) -> Result<()> {
     let candidates = vec![
-        ("vectors.db", vectors_db_path(config)),
-        ("palace.db", palace_db_path(config)),
-        ("knowledge.db", knowledge_db_path(config)),
+        ("vectors.db", config.vectors_db_path()),
+        ("palace.db", config.palace_db_path()),
+        ("knowledge.db", config.knowledge_db_path()),
     ];
 
     let mut checks = Vec::new();
@@ -964,7 +942,7 @@ async fn run_app(cli: Cli) -> Result<()> {
 
     let mut config = MempalaceConfig::default();
     if let Some(p) = cli.palace {
-        config.palace_path = p;
+        config = config.with_palace_path(p);
     }
 
     match cli.command {
@@ -991,31 +969,33 @@ async fn run_app(cli: Cli) -> Result<()> {
             let m = mode.unwrap_or_else(|| "projects".to_string());
             match m.to_ascii_lowercase().as_str() {
                 "convos" => {
-                    if include_ignored {
-                        eprintln!("  [WARN] --include-ignored has no effect in convos mode.");
-                    }
-                    mempalace_rs::convo_miner::mine_convos(
-                        &dir,
-                        &storage,
-                        &config,
-                        wing.as_deref(),
+                    let options = mempalace_rs::convo_miner::ConvoMineOptions {
+                        wing_override: wing,
+                        agent,
+                        include_ignored,
+                        limit,
+                        dry_run,
+                        ..Default::default()
+                    };
+                    mempalace_rs::convo_miner::mine_convos_with_options(
+                        &dir, &storage, &config, options,
                     )
                     .await?;
                 }
                 "project" | "projects" => {
-                    if include_ignored && !no_gitignore {
-                        println!(
-                            "  Note: --include-ignored disables .gitignore filtering for this run (path-scoped allowlists require miner.rs MineOptions support)."
-                        );
-                    }
-                    let options = mempalace_rs::miner::MineOptions {
+                    let options = mempalace_rs::miner::ProjectMineOptions {
                         wing_override: wing,
-                        no_gitignore: no_gitignore || include_ignored,
+                        no_gitignore,
+                        include_ignored,
                         agent,
                         limit,
                         dry_run,
+                        ..Default::default()
                     };
-                    mempalace_rs::miner::mine_project(&dir, &storage, &config, options).await?;
+                    mempalace_rs::miner::mine_project_with_options(
+                        &dir, &storage, &config, options,
+                    )
+                    .await?;
                 }
                 other => {
                     return Err(anyhow!(
@@ -1056,7 +1036,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             let do_backup = backup || !no_backup;
             let bdir = backup_dir.unwrap_or_else(|| default_backup_dir(&config));
             if dry_run {
-                let db_path = vectors_db_path(&config);
+                let db_path = config.vectors_db_path();
                 let count = if db_path.exists() {
                     Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                         .ok()
@@ -1070,7 +1050,7 @@ async fn run_app(cli: Cli) -> Result<()> {
                 };
                 println!(
                     "  [DRY RUN] Would rebuild {} from {} memories in {} (backup: {}).",
-                    vectors_index_path(&config).display(),
+                    config.vectors_index_path().display(),
                     count,
                     db_path.display(),
                     if do_backup {
@@ -1148,7 +1128,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             room,
         } => {
             let fmt = ExportFormat::from_str(&format)?;
-            let db_path = vectors_db_path(&config);
+            let db_path = config.vectors_db_path();
             let stats = exporter::export_from_sqlite(
                 &db_path,
                 &output,
@@ -1178,7 +1158,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         } => {
             let is_dry_run = !apply;
             if let Some(src_dir) = merge_from {
-                let dst_dir = dest.unwrap_or_else(|| config.config_dir.clone());
+                let dst_dir = dest.unwrap_or_else(|| config.palace_dir());
                 let sync_mode = SyncMode::from_str(&mode)?;
                 let options = SyncOptions {
                     dry_run: is_dry_run,
@@ -1220,8 +1200,8 @@ async fn run_app(cli: Cli) -> Result<()> {
                 if let Some(d) = dir {
                     roots.push(PathBuf::from(d));
                 }
-                let db_path = vectors_db_path(&config);
-                let idx_path = vectors_index_path(&config);
+                let db_path = config.vectors_db_path();
+                let idx_path = config.vectors_index_path();
                 let options = OrphanSyncOptions {
                     wing,
                     roots,
@@ -1269,7 +1249,7 @@ async fn run_app(cli: Cli) -> Result<()> {
                 }
             }
             HallwaysCommands::Build { wing, min_count } => {
-                let vs = VectorStorage::new(vectors_db_path(&config), vectors_index_path(&config))?;
+                let vs = VectorStorage::open_for_config(&config)?;
                 let created = hallways::compute_hallways_for_wing(&config, &wing, &vs, min_count)?;
                 println!(
                     "  ✓ Computed {} hallway(s) for wing '{}' (min_count={})",
@@ -1308,7 +1288,8 @@ async fn run_app(cli: Cli) -> Result<()> {
         Commands::McpServer => {
             let _storage = open_storage(&config)?;
             let _kg = mempalace_rs::knowledge_graph::KnowledgeGraph::new(
-                knowledge_db_path(&config)
+                config
+                    .knowledge_db_path()
                     .to_str()
                     .unwrap_or("knowledge.db"),
             )?;

@@ -633,10 +633,7 @@ pub async fn mine_project_with_options(
     let mut vs = if options.dry_run {
         None
     } else {
-        Some(VectorStorage::new(
-            config.config_dir.join("vectors.db"),
-            config.config_dir.join("vectors.usearch"),
-        )?)
+        Some(VectorStorage::open_for_config(config)?)
     };
 
     const BATCH_SIZE: usize = 32;
@@ -750,7 +747,7 @@ pub async fn mine_project_with_options(
                             )?;
                             batch_flushes += 1;
                             if batch_flushes.is_multiple_of(10) {
-                                store.save_index(config.config_dir.join("vectors.usearch"))?;
+                                store.save_index_for_config(config)?;
                             }
                         }
                     }
@@ -792,7 +789,7 @@ pub async fn mine_project_with_options(
                 batch_mtimes,
             )?;
         }
-        store.save_index(config.config_dir.join("vectors.usearch"))?;
+        store.save_index_for_config(config)?;
     }
 
     Ok(report)

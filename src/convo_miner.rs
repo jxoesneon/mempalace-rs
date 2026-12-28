@@ -608,10 +608,7 @@ pub async fn mine_convos_with_options(
     let mut vs = if options.dry_run {
         None
     } else {
-        Some(VectorStorage::new(
-            config.config_dir.join("vectors.db"),
-            config.config_dir.join("vectors.usearch"),
-        )?)
+        Some(VectorStorage::open_for_config(config)?)
     };
 
     for path in files {
@@ -694,7 +691,7 @@ pub async fn mine_convos_with_options(
     }
 
     if let Some(store) = vs.as_ref() {
-        store.save_index(config.config_dir.join("vectors.usearch"))?;
+        store.save_index_for_config(config)?;
     }
 
     Ok(report)

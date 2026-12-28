@@ -37,6 +37,8 @@ fn run_cli(home: &Path, palace_dir: &Path, args: &[&str]) -> Output {
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
         .env_remove("MEMPALACE_TEST_MODE")
+        .env_remove("MEMPALACE_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("MEMPALACE_PALACE_PATH")
         .env_remove("MEMPAL_PALACE_PATH")
         .arg("--palace")
@@ -201,8 +203,8 @@ fn test_cli_init_instructions_backup_and_integrity_without_embedder() {
     let ic_json: Value = serde_json::from_str(&stdout_str(&ic)).unwrap();
     assert_eq!(ic_json["ok"], true);
 
-    // Corrupt a DB file and confirm integrity-check fails non-zero
-    fs::write(config_dir.join("knowledge.db"), b"not a sqlite database").unwrap();
+    // Corrupt a DB file in the explicit palace dir and confirm integrity-check fails non-zero
+    fs::write(palace.join("knowledge.db"), b"not a sqlite database").unwrap();
     let ic_bad = run_cli(&home, &palace, &["integrity-check", "--json"]);
     assert!(!ic_bad.status.success());
     let ic_bad_json: Value = serde_json::from_str(&stdout_str(&ic_bad)).unwrap();
@@ -227,8 +229,8 @@ fn test_cli_export_and_sync_orphan_lifecycle_without_embedder() {
     fs::write(&ignored_file, "temporary log").unwrap();
     fs::write(project.join(".gitignore"), "*.log\n").unwrap();
 
-    // Seed vectors.db directly so this test verifies offline read-only export & orphan sync
-    let db_path = config_dir.join("vectors.db");
+    // Seed vectors.db directly in the explicit palace dir so this test verifies offline read-only export & orphan sync
+    let db_path = palace.join("vectors.db");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute_batch(
         "CREATE TABLE memories (
