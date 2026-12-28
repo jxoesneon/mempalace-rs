@@ -4,6 +4,8 @@
 //! It enables users to give their AI "memory" by mining local projects and
 //! conversations into a structured palace and knowledge graph.
 
+#![recursion_limit = "1024"]
+
 pub mod backups;
 pub mod benchmark;
 pub mod benchmarks;
@@ -37,21 +39,26 @@ pub mod knowledge_graph;
 pub mod layers;
 pub mod llm_client;
 pub mod llm_refine;
+pub mod maintenance;
 pub mod mcp_server;
 pub mod migrate;
 pub mod miner;
 pub mod models;
 pub mod normalize;
 pub mod onboarding;
+pub mod palace_audit;
 pub mod palace_graph;
 pub mod project_scanner;
 pub mod query_sanitizer;
+pub mod retention;
+pub mod revisions;
 pub mod room_detector_local;
 pub mod searcher;
 pub mod service;
 pub mod shared;
 pub mod sources;
 pub mod spellcheck;
+pub mod tunnels;
 pub use spellcheck::{should_skip, SpellChecker};
 pub mod split_mega_files;
 pub mod storage;

@@ -628,6 +628,14 @@ pub async fn mine_convos_with_options(
                     report.files_processed += 1;
                     continue;
                 }
+                if !options.dry_run {
+                    crate::revisions::record_source_file_revisions(
+                        &store.db,
+                        &config.palace_dir(),
+                        &source_file,
+                        "remine_overwrite",
+                    )?;
+                }
             }
         }
 
@@ -659,6 +667,20 @@ pub async fn mine_convos_with_options(
                 }
 
                 if let Some(store) = vs.as_mut() {
+                    let old_ids: Vec<i64> = {
+                        let mut stmt = store.db.prepare(
+                            "SELECT id FROM memories WHERE source_file = ?1 ORDER BY id",
+                        )?;
+                        {
+                            let rows = stmt.query_map(rusqlite::params![source_file], |row| {
+                                row.get::<_, i64>(0)
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        }
+                    };
+                    for old_id in old_ids {
+                        store.delete_memory(old_id)?;
+                    }
                     for (doc, meta) in documents.iter().zip(metadatas.iter()) {
                         let room = meta
                             .get("room")
