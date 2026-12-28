@@ -909,6 +909,127 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             }
         },
         {
+            "name": "mempalace_create_tunnel",
+            "description": "Create a cross-wing tunnel linking two palace locations. Use when content in one project relates to another.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_wing": { "type": "string", "description": "Wing of the source" },
+                    "source_room": { "type": "string", "description": "Room in the source wing" },
+                    "target_wing": { "type": "string", "description": "Wing of the target" },
+                    "target_room": { "type": "string", "description": "Room in the target wing" },
+                    "label": { "type": "string", "description": "Description of the connection" },
+                    "source_drawer_id": { "type": "string", "description": "Optional specific drawer ID" },
+                    "target_drawer_id": { "type": "string", "description": "Optional specific drawer ID" }
+                },
+                "required": ["source_wing", "source_room", "target_wing", "target_room"]
+            }
+        },
+        {
+            "name": "mempalace_list_tunnels",
+            "description": "List all explicit cross-wing tunnels. Optionally filter by wing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wing": { "type": "string", "description": "Filter tunnels by wing (shows tunnels where wing is source or target)" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_delete_tunnel",
+            "description": "Delete an explicit tunnel by its ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tunnel_id": { "type": "string", "description": "Tunnel ID to delete" }
+                },
+                "required": ["tunnel_id"]
+            }
+        },
+        {
+            "name": "mempalace_follow_tunnels",
+            "description": "Follow tunnels from a room to see what it connects to in other wings. Returns connected rooms with drawer previews.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wing": { "type": "string", "description": "Wing to start from" },
+                    "room": { "type": "string", "description": "Room to follow tunnels from" }
+                },
+                "required": ["wing", "room"]
+            }
+        },
+        {
+            "name": "mempalace_list_hallways",
+            "description": "List within-wing hallway records strongest first, paged. Optionally filter by wing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wing": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 }
+                }
+            }
+        },
+        {
+            "name": "mempalace_delete_hallway",
+            "description": "Delete a hallway record by its ID. Returns {deleted: bool}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hallway_id": { "type": "string", "description": "Hallway ID to delete" }
+                },
+                "required": ["hallway_id"]
+            }
+        },
+        {
+            "name": "mempalace_mine",
+            "description": "Mine a directory into the palace — the MCP equivalent of `mempalace mine`. Runs synchronously and returns the miner's summary as `output`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Directory to mine, or one conversation file with mode='convos'." },
+                    "mode": { "type": "string", "enum": ["projects", "convos", "extract"], "default": "projects" },
+                    "wing": { "type": "string" },
+                    "agent": { "type": "string", "default": "mempalace" },
+                    "limit": { "type": "integer", "default": 0 },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "extract": { "type": "string", "enum": ["exchange", "general"], "default": "exchange" },
+                    "include_ignored": { "type": "array", "items": { "type": "string" } },
+                    "include_subagents": { "type": "boolean", "default": false },
+                    "keep_wing": { "type": "boolean", "default": false }
+                },
+                "required": ["source"]
+            }
+        },
+        {
+            "name": "mempalace_sync",
+            "description": "Prune drawers whose source files are gitignored, deleted, or moved. Returns dry-run report by default; pass apply=true to commit deletions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "wing": { "type": "string" },
+                    "apply": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "mempalace_hook_settings",
+            "description": "Get or set hook behavior. silent_save: True = save directly, False = legacy blocking. desktop_toast: True = show desktop notification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "silent_save": { "type": "boolean" },
+                    "desktop_toast": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_memories_filed_away",
+            "description": "Check if a recent palace checkpoint was saved. Returns message count and timestamp.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "mempalace_kg_query",
             "description": "Query the Knowledge Graph for relationships involving a specific entity, with optional point-in-time 'as_of' filter.",
             "inputSchema": {
@@ -1103,6 +1224,16 @@ impl McpServer {
             "mempalace_delete_drawer" => self.mempalace_delete_drawer(args).await,
             "mempalace_delete_drawers" => self.mempalace_delete_drawers(args).await,
             "mempalace_delete_by_source" => self.mempalace_delete_by_source(args).await,
+            "mempalace_create_tunnel" => self.mempalace_create_tunnel(args).await,
+            "mempalace_list_tunnels" => self.mempalace_list_tunnels(args).await,
+            "mempalace_delete_tunnel" => self.mempalace_delete_tunnel(args).await,
+            "mempalace_follow_tunnels" => self.mempalace_follow_tunnels(args).await,
+            "mempalace_list_hallways" => self.mempalace_list_hallways(args).await,
+            "mempalace_delete_hallway" => self.mempalace_delete_hallway(args).await,
+            "mempalace_mine" => self.mempalace_mine(args).await,
+            "mempalace_sync" => self.mempalace_sync(args).await,
+            "mempalace_hook_settings" => self.mempalace_hook_settings(args).await,
+            "mempalace_memories_filed_away" => self.mempalace_memories_filed_away().await,
             "mempalace_kg_query" => self.mempalace_kg_query(args).await,
             "mempalace_kg_add" => self.mempalace_kg_add(args).await,
             "mempalace_kg_invalidate" => self.mempalace_kg_invalidate(args).await,
@@ -1661,12 +1792,32 @@ impl McpServer {
             }
         }
 
-        let (final_content, final_wing, final_room, content_changed) = {
+        let (final_content, final_wing, final_room, content_changed, revision_id) = {
             let mut guard = self.open_vector_storage_guard()?;
             let store = guard
                 .as_mut()
                 .ok_or_else(|| anyhow!("Vector storage unavailable"))?;
             let existing = store.get_memory_by_id(id)?;
+
+            // Upstream `tool_update_drawer` preserves the replaced text before
+            // overwrite; failure to write history aborts the update.
+            let revision = if new_content.is_some() {
+                Some(crate::revisions::append_drawer_revision(
+                    &self.config.palace_dir(),
+                    id.to_string(),
+                    &existing.text_content,
+                    Some(json!({
+                        "wing": existing.wing.clone(),
+                        "room": existing.room.clone(),
+                        "source_file": existing.source_file.clone(),
+                        "valid_from": existing.valid_from,
+                        "valid_to": existing.valid_to,
+                    })),
+                )?)
+            } else {
+                None
+            };
+            let revision_id = revision.map(|r| r.revision_id);
 
             let target_content = new_content.unwrap_or(&existing.text_content).to_string();
             let target_wing = new_wing.unwrap_or(&existing.wing).to_string();
@@ -1701,7 +1852,13 @@ impl McpServer {
                 )?;
             }
 
-            (target_content, target_wing, target_room, changed)
+            (
+                target_content,
+                target_wing,
+                target_room,
+                changed,
+                revision_id,
+            )
         };
 
         {
@@ -1716,7 +1873,8 @@ impl McpServer {
                 "wing": final_wing,
                 "room": final_room,
                 "content_changed": content_changed,
-                "content_len": final_content.len()
+                "content_len": final_content.len(),
+                "revision_id": revision_id.clone()
             }),
         )
         .await;
@@ -1727,7 +1885,8 @@ impl McpServer {
             "memory_id": id,
             "wing": final_wing,
             "room": final_room,
-            "content_changed": content_changed
+            "content_changed": content_changed,
+            "revision_id": revision_id
         }))
     }
 
@@ -1750,11 +1909,18 @@ impl McpServer {
         }
 
         self.searcher.delete_memory(memory_id)?;
+        let revisions_purged = crate::revisions::purge_drawer_revisions(
+            &self.config.palace_dir(),
+            &[memory_id.to_string()],
+            record.source_file.as_deref(),
+        )?;
 
         Ok(json!({
             "status": "success",
+            "success": true,
             "memory_id": memory_id,
-            "drawer_id": memory_id.to_string()
+            "drawer_id": memory_id.to_string(),
+            "revisions_purged": revisions_purged
         }))
     }
 
@@ -1763,6 +1929,9 @@ impl McpServer {
         let mut results = Vec::with_capacity(raw_ids.len());
         let mut deleted = 0usize;
         let mut errors = 0usize;
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut deleted_sources: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
 
         {
             let mut guard = self.open_vector_storage_guard()?;
@@ -1810,6 +1979,10 @@ impl McpServer {
                     let _ = store.index.remove(id as u64);
                 }
                 deleted += 1;
+                deleted_ids.push(id.to_string());
+                if let Some(source_file) = record.source_file.clone() {
+                    deleted_sources.insert(source_file);
+                }
                 results.push(json!({
                     "drawer_id": id.to_string(),
                     "memory_id": id,
@@ -1828,10 +2001,29 @@ impl McpServer {
         )
         .await;
 
+        let mut revisions_purged = 0usize;
+        if !deleted_ids.is_empty() {
+            for source_file in &deleted_sources {
+                revisions_purged += crate::revisions::purge_drawer_revisions(
+                    &self.config.palace_dir(),
+                    &deleted_ids,
+                    Some(source_file),
+                )?;
+            }
+            if deleted_sources.is_empty() {
+                revisions_purged += crate::revisions::purge_drawer_revisions(
+                    &self.config.palace_dir(),
+                    &deleted_ids,
+                    None,
+                )?;
+            }
+        }
+
         Ok(json!({
             "results": results,
             "deleted": deleted,
-            "errors": errors
+            "errors": errors,
+            "revisions_purged": revisions_purged
         }))
     }
 
@@ -1944,13 +2136,353 @@ impl McpServer {
             .await;
         }
 
+        let revisions_purged = if !dry_run {
+            crate::revisions::purge_drawer_revisions(
+                &self.config.palace_dir(),
+                &matched_ids
+                    .iter()
+                    .map(|(id, _)| id.to_string())
+                    .collect::<Vec<_>>(),
+                Some(source_file),
+            )?
+        } else {
+            0
+        };
+
         Ok(json!({
             "source_file": source_file,
             "dry_run": dry_run,
             "matched": matched_ids.len(),
             "deleted": deleted,
             "skipped_protected": protected_count,
-            "sample": sample
+            "sample": sample,
+            "revisions_purged": revisions_purged
+        }))
+    }
+
+    pub async fn mempalace_create_tunnel(&self, args: &Value) -> Result<Value> {
+        let source_wing = args["source_wing"]
+            .as_str()
+            .ok_or_else(|| anyhow!("source_wing is required"))?;
+        let source_room = args["source_room"]
+            .as_str()
+            .ok_or_else(|| anyhow!("source_room is required"))?;
+        let target_wing = args["target_wing"]
+            .as_str()
+            .ok_or_else(|| anyhow!("target_wing is required"))?;
+        let target_room = args["target_room"]
+            .as_str()
+            .ok_or_else(|| anyhow!("target_room is required"))?;
+        let label = args["label"].as_str().unwrap_or("");
+        let source_drawer_id = args["source_drawer_id"].as_str();
+        let target_drawer_id = args["target_drawer_id"].as_str();
+        let tunnel = crate::tunnels::create_tunnel(
+            &self.config,
+            source_wing,
+            source_room,
+            target_wing,
+            target_room,
+            label,
+            source_drawer_id,
+            target_drawer_id,
+            "explicit",
+        )?;
+        self.wal_log(
+            "create_tunnel",
+            json!({"tunnel_id": tunnel.id.clone(), "source_wing": source_wing, "source_room": source_room, "target_wing": target_wing, "target_room": target_room}),
+        )
+        .await;
+        Ok(crate::tunnels::tunnel_json(&tunnel))
+    }
+
+    pub async fn mempalace_list_tunnels(&self, args: &Value) -> Result<Value> {
+        let wing = args["wing"].as_str();
+        let tunnels = crate::tunnels::list_tunnels(&self.config, wing)?;
+        Ok(json!(tunnels))
+    }
+
+    pub async fn mempalace_delete_tunnel(&self, args: &Value) -> Result<Value> {
+        let tunnel_id = args["tunnel_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("tunnel_id is required"))?;
+        if crate::tunnels::delete_tunnel(&self.config, tunnel_id)? {
+            self.wal_log("delete_tunnel", json!({"tunnel_id": tunnel_id}))
+                .await;
+        }
+        Ok(json!({"deleted": tunnel_id}))
+    }
+
+    pub async fn mempalace_follow_tunnels(&self, args: &Value) -> Result<Value> {
+        let wing = args["wing"]
+            .as_str()
+            .ok_or_else(|| anyhow!("wing is required"))?;
+        let room = args["room"]
+            .as_str()
+            .ok_or_else(|| anyhow!("room is required"))?;
+        Ok(json!(crate::tunnels::follow_tunnels(
+            &self.config,
+            wing,
+            room,
+            true
+        )?))
+    }
+
+    pub async fn mempalace_list_hallways(&self, args: &Value) -> Result<Value> {
+        let wing = args["wing"].as_str();
+        let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+        let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+        let mut hallways = crate::hallways::list_hallways(&self.config, wing);
+        hallways.sort_by(|a, b| {
+            b.co_occurrence_count
+                .cmp(&a.co_occurrence_count)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let total = hallways.len();
+        let page: Vec<_> = hallways.into_iter().skip(offset).take(limit).collect();
+        let count = page.len();
+        Ok(json!({
+            "hallways": page,
+            "total": total,
+            "count": count,
+            "offset": offset,
+            "limit": limit,
+        }))
+    }
+
+    pub async fn mempalace_delete_hallway(&self, args: &Value) -> Result<Value> {
+        let hallway_id = args["hallway_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("hallway_id is required"))?;
+        let hallways = crate::hallways::load_hallways(&self.config);
+        let before = hallways.len();
+        let kept: Vec<_> = hallways
+            .into_iter()
+            .filter(|h| h.id != hallway_id)
+            .collect();
+        let deleted = kept.len() != before;
+        if deleted {
+            let path = self.config.config_dir.join("hallways.json");
+            crate::shared::save_json_file(&path, &json!({"schema_version": 1, "hallways": kept}))?;
+        }
+        Ok(json!({"deleted": deleted}))
+    }
+
+    pub async fn mempalace_mine(&self, args: &Value) -> Result<Value> {
+        let source = args["source"]
+            .as_str()
+            .ok_or_else(|| anyhow!("source is required"))?;
+        let mode = args["mode"].as_str().unwrap_or("projects");
+        if !matches!(mode, "projects" | "convos" | "extract") {
+            return Ok(
+                json!({"success": false, "error": format!("invalid mode '{mode}'; expected one of: projects, convos, extract")}),
+            );
+        }
+        let include_ignored = args
+            .get("include_ignored")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if include_ignored
+            .iter()
+            .any(|v| v.as_str().map(str::trim).unwrap_or_default().is_empty())
+        {
+            return Ok(
+                json!({"success": false, "error": "include_ignored must be an array of non-empty project-relative path strings", "error_class": "ValueError"}),
+            );
+        }
+        if !include_ignored.is_empty() && mode != "projects" {
+            return Ok(
+                json!({"success": false, "error": "include_ignored is supported only in projects mode", "error_class": "ValueError"}),
+            );
+        }
+        let source_path = PathBuf::from(crate::config::expand_tilde(source));
+        if !source_path.is_dir() && !(mode == "convos" && source_path.is_file()) {
+            if source_path.is_file() {
+                return Ok(
+                    json!({"success": false, "error": format!("{mode} mode mines directories; {source:?} is a file — pass its directory, or use mode='convos' for a single conversation file")}),
+                );
+            }
+            return Ok(json!({"success": false, "error": format!("source not found: {source:?}")}));
+        }
+
+        let wing = args["wing"].as_str().map(str::to_string);
+        let agent = args["agent"].as_str().unwrap_or("mempalace").to_string();
+        let limit_raw = args["limit"].as_u64().unwrap_or(0) as usize;
+        let limit = (limit_raw > 0).then_some(limit_raw);
+        let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+        let storage = crate::storage::Storage::open_for_config(&self.config)?;
+        let src = source_path.to_string_lossy().to_string();
+
+        let mined = match mode {
+            "convos" => {
+                let extract_mode = if args["extract"].as_str().unwrap_or("exchange") == "general" {
+                    crate::extractor::ExtractionMode::General
+                } else {
+                    crate::extractor::ExtractionMode::Exchange
+                };
+                let options = crate::convo_miner::ConvoMineOptions {
+                    wing_override: wing,
+                    agent: Some(agent),
+                    extract_mode,
+                    include_subagents: args["include_subagents"].as_bool().unwrap_or(false),
+                    limit,
+                    dry_run,
+                    ..Default::default()
+                };
+                crate::convo_miner::mine_convos_with_options(&src, &storage, &self.config, options)
+                    .await
+                    .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+            }
+            "extract" => {
+                // Rust's project miner already contains the local office-format
+                // extraction path used by the CLI; there is no separate optional
+                // Python dependency stack to invoke.
+                let options = crate::miner::ProjectMineOptions {
+                    wing_override: wing,
+                    agent: Some(agent),
+                    limit,
+                    dry_run,
+                    extract_office_formats: true,
+                    ..Default::default()
+                };
+                crate::miner::mine_project_with_options(&src, &storage, &self.config, options)
+                    .await
+                    .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+            }
+            _ => {
+                let options = crate::miner::ProjectMineOptions {
+                    wing_override: wing,
+                    agent: Some(agent),
+                    limit,
+                    dry_run,
+                    include_ignored: !include_ignored.is_empty(),
+                    ..Default::default()
+                };
+                crate::miner::mine_project_with_options(&src, &storage, &self.config, options)
+                    .await
+                    .map(|report| serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+            }
+        };
+
+        match mined {
+            Ok(output) => {
+                self.wal_log(
+                    "mine",
+                    json!({"source": source, "mode": mode, "dry_run": dry_run}),
+                )
+                .await;
+                Ok(json!({"success": true, "mode": mode, "dry_run": dry_run, "output": output}))
+            }
+            Err(e) => Ok(
+                json!({"success": false, "error": format!("mine failed: {e}"), "error_class": "Error"}),
+            ),
+        }
+    }
+
+    pub async fn mempalace_sync(&self, args: &Value) -> Result<Value> {
+        let apply = args["apply"].as_bool().unwrap_or(false);
+        let wing = args["wing"].as_str().map(str::to_string);
+        let roots = args["project_dir"]
+            .as_str()
+            .map(|p| vec![PathBuf::from(crate::config::expand_tilde(p))])
+            .unwrap_or_default();
+        let options = crate::sync::OrphanSyncOptions {
+            wing,
+            roots,
+            dry_run: !apply,
+        };
+        match crate::sync::prune_orphans(
+            self.config.vectors_db_path(),
+            Some(&self.config.vectors_index_path()),
+            &options,
+        ) {
+            Ok(report) => {
+                if apply {
+                    self.wal_log(
+                        "sync",
+                        json!({"deleted": report.deleted, "scanned": report.scanned}),
+                    )
+                    .await;
+                }
+                let mut value = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("success".to_string(), json!(true));
+                }
+                Ok(value)
+            }
+            Err(e) => Ok(json!({"success": false, "error": format!("sync failed: {e}")})),
+        }
+    }
+
+    pub async fn mempalace_hook_settings(&self, args: &Value) -> Result<Value> {
+        let path = self.config.config_dir.join("hook_settings.json");
+        let mut settings = if path.exists() {
+            serde_json::from_str::<Value>(&fs::read_to_string(&path)?).unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        };
+        let current_silent = settings["silent_save"].as_bool().unwrap_or(true);
+        let current_toast = settings["desktop_toast"].as_bool().unwrap_or(false);
+        let mut silent = current_silent;
+        let mut toast = current_toast;
+        let mut updated = Vec::new();
+        if let Some(value) = args.get("silent_save").and_then(Value::as_bool) {
+            silent = value;
+            updated.push(format!("silent_save → {value}"));
+        }
+        if let Some(value) = args.get("desktop_toast").and_then(Value::as_bool) {
+            toast = value;
+            updated.push(format!("desktop_toast → {value}"));
+        }
+        if !updated.is_empty() {
+            fs::create_dir_all(&self.config.config_dir)?;
+            settings["silent_save"] = json!(silent);
+            settings["desktop_toast"] = json!(toast);
+            fs::write(&path, serde_json::to_string_pretty(&settings)?)?;
+        }
+        let mut out = json!({
+            "success": true,
+            "settings": {"silent_save": silent, "desktop_toast": toast},
+        });
+        if !updated.is_empty() {
+            out["updated"] = json!(updated);
+        }
+        Ok(out)
+    }
+
+    pub async fn mempalace_memories_filed_away(&self) -> Result<Value> {
+        let candidates = [
+            self.config
+                .config_dir
+                .join("state")
+                .join("hook_state")
+                .join("last_checkpoint"),
+            self.config
+                .config_dir
+                .join("hook_state")
+                .join("last_checkpoint"),
+        ];
+        let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+            return Ok(json!({
+                "status": "quiet",
+                "message": "No recent journal entry",
+                "count": 0,
+                "timestamp": null,
+            }));
+        };
+        let data: Value =
+            serde_json::from_str(&fs::read_to_string(&path)?).unwrap_or_else(|_| json!({}));
+        let _ = fs::remove_file(&path);
+        let count = data["msgs"]
+            .as_u64()
+            .or_else(|| data["count"].as_u64())
+            .unwrap_or(0);
+        let timestamp = data["timestamp"].clone();
+        Ok(json!({
+            "status": "ok",
+            "message": format!("{count} memories filed away"),
+            "count": count,
+            "timestamp": timestamp,
         }))
     }
 

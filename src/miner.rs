@@ -681,6 +681,14 @@ pub async fn mine_project_with_options(
                     report.files_processed += 1;
                     continue;
                 }
+                if !options.dry_run {
+                    crate::revisions::record_source_file_revisions(
+                        &store.db,
+                        &config.palace_dir(),
+                        &source_file,
+                        "re-mine overwrite",
+                    )?;
+                }
             }
         }
 
@@ -726,6 +734,19 @@ pub async fn mine_project_with_options(
                     .unwrap_or(false);
                 if was_truncated {
                     report.files_truncated_by_chunk_limit += 1;
+                }
+
+                if let Some(store) = vs.as_mut() {
+                    let old_ids: Vec<i64> = {
+                        let mut stmt = store.db.prepare(
+                            "SELECT id FROM memories WHERE source_file = ?1 ORDER BY id",
+                        )?;
+                        stmt.query_map(rusqlite::params![source_file], |row| row.get::<_, i64>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for old_id in old_ids {
+                        store.delete_memory(old_id)?;
+                    }
                 }
 
                 let mut count = 0usize;

@@ -280,6 +280,35 @@ enum Commands {
         #[command(subcommand)]
         action: Option<HallwaysCommands>,
     },
+    #[command(about = "Propose or prune cross-wing tunnels")]
+    Tunnels {
+        #[command(subcommand)]
+        action: TunnelsCommands,
+    },
+    #[command(about = "Wing maintenance")]
+    Wings {
+        #[command(subcommand)]
+        action: WingsCommands,
+    },
+    #[command(about = "Knowledge graph maintenance")]
+    Kg {
+        #[command(subcommand)]
+        action: KgCommands,
+    },
+    #[command(about = "Propose or apply a closed room set for a wing")]
+    Rooms {
+        #[command(subcommand)]
+        action: RoomsCommands,
+    },
+    #[command(about = "Score how well organized the palace is")]
+    Audit {
+        #[arg(long, help = "Emit the full report as JSON")]
+        json: bool,
+        #[arg(long, help = "Suppress per-step progress lines")]
+        quiet: bool,
+        #[arg(long, help = "Exit 2 when the overall score is below SCORE")]
+        fail_under: Option<u8>,
+    },
     #[command(about = "Semantic deduplication. Merges similar memories.")]
     Prune {
         #[arg(short, long, default_value_t = 0.85)]
@@ -410,6 +439,86 @@ enum HallwaysCommands {
     },
     #[command(about = "Delete a persisted hallway by id")]
     Delete { id: String },
+}
+
+#[derive(Subcommand)]
+enum TunnelsCommands {
+    #[command(about = "Rank shared entities across wings into a reviewable tunnel plan")]
+    Propose {
+        #[arg(long, default_value_t = 60, help = "Cap on proposed tunnels")]
+        max: usize,
+        #[arg(long, help = "Create the saved plan")]
+        yes: bool,
+    },
+    #[command(about = "Remove generic, dangling, or duplicate tunnels")]
+    Prune {
+        #[arg(long, help = "Apply the prune")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WingsCommands {
+    #[command(about = "Re-key a machine-level transcript wing into one wing per source project")]
+    Split {
+        #[arg(long, help = "Wing to split")]
+        wing: String,
+        #[arg(long, help = "Apply the saved plan")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum KgCommands {
+    #[command(about = "Copy facts from another knowledge graph file")]
+    ImportLegacy {
+        #[arg(long = "from", help = "Graph file to copy from")]
+        source: Option<PathBuf>,
+        #[arg(long, help = "Write the copied rows")]
+        yes: bool,
+    },
+    #[command(about = "Map one-off predicates onto a closed vocabulary")]
+    Normalize {
+        #[arg(long, help = "Comma-separated allowed predicates")]
+        vocabulary: Option<String>,
+        #[arg(long, help = "Apply <palace>/kg/normalize.json")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoomsCommands {
+    #[command(about = "Sample a wing and generate a reviewable closed room set")]
+    Propose {
+        #[arg(long, help = "Wing to design rooms for")]
+        wing: String,
+        #[arg(long, default_value_t = 60, help = "Drawers to sample")]
+        sample: usize,
+        #[arg(long, default_value_t = 0, help = "Sampling seed")]
+        seed: u64,
+        #[arg(long, default_value_t = 12, help = "Upper bound on proposed rooms")]
+        max_rooms: usize,
+    },
+    #[command(about = "Assign drawers in a wing to their nearest room")]
+    Apply {
+        #[arg(long, help = "Wing whose room set to apply")]
+        wing: String,
+        #[arg(long, help = "Minimum similarity to move a drawer")]
+        threshold: Option<f64>,
+        #[arg(
+            long = "from",
+            help = "Comma-separated rooms whose drawers may move, or 'all'"
+        )]
+        from_rooms: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Print N example drawers per destination room"
+        )]
+        show: usize,
+        #[arg(long, help = "Write the room changes")]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1347,6 +1456,196 @@ async fn run_app(cli: Cli) -> Result<()> {
                 }
             }
         },
+        Commands::Tunnels { action } => match action {
+            TunnelsCommands::Propose { max, yes } => {
+                if yes {
+                    let plan = mempalace_rs::tunnels::load_tunnel_proposal(&config)?;
+                    let created = mempalace_rs::tunnels::apply_tunnel_proposal(&config, &plan)?;
+                    println!("  ✓ Created {created} tunnel(s) from the saved proposal");
+                } else {
+                    let plan = mempalace_rs::tunnels::propose_tunnels(&config, max, None)?;
+                    let path = mempalace_rs::tunnels::save_tunnel_proposal(&config, &plan)?;
+                    println!(
+                        "Tunnel proposal: {} candidate(s), {} selected; saved to {}",
+                        plan["candidates"].as_u64().unwrap_or(0),
+                        plan["tunnels"].as_array().map(|a| a.len()).unwrap_or(0),
+                        path.display()
+                    );
+                    for row in plan["tunnels"].as_array().into_iter().flatten().take(20) {
+                        println!(
+                            "  {}  {} ↔ {}  strength={}",
+                            row["entity"].as_str().unwrap_or(""),
+                            row["wing_a"].as_str().unwrap_or(""),
+                            row["wing_b"].as_str().unwrap_or(""),
+                            row["strength"].as_u64().unwrap_or(0)
+                        );
+                    }
+                    println!("Run `mempalace tunnels propose --yes` to create this saved plan.");
+                }
+            }
+            TunnelsCommands::Prune { yes } => {
+                let report = mempalace_rs::tunnels::prune_tunnels(&config, yes)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !yes {
+                    println!("[DRY RUN] Pass --yes to remove these tunnels.");
+                }
+            }
+        },
+        Commands::Wings { action } => match action {
+            WingsCommands::Split { wing, yes } => {
+                if yes {
+                    let plan = mempalace_rs::maintenance::load_split_plan(&config, &wing)?;
+                    let report = mempalace_rs::maintenance::apply_wing_split(&config, &plan)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let plan = mempalace_rs::maintenance::plan_wing_split(&config, &wing)?;
+                    let path = mempalace_rs::maintenance::save_split_plan(&config, &plan)?;
+                    println!(
+                        "Wing split plan for '{}' saved to {} ({} project(s), {} unresolved drawer(s))",
+                        wing,
+                        path.display(),
+                        plan["projects"].as_object().map(|o| o.len()).unwrap_or(0),
+                        plan["unresolved"].as_u64().unwrap_or(0)
+                    );
+                    for (target, drawers) in mempalace_rs::maintenance::split_plan_targets(&plan) {
+                        println!("  {target}: {drawers} drawer(s)");
+                    }
+                    println!(
+                        "Run `mempalace wings split --wing {wing} --yes` to apply this saved plan."
+                    );
+                }
+            }
+        },
+        Commands::Kg { action } => match action {
+            KgCommands::ImportLegacy { source, yes } => {
+                let source =
+                    source.unwrap_or_else(|| config.config_dir.join("knowledge_graph.sqlite3"));
+                let report = mempalace_rs::maintenance::import_legacy_kg(&config, &source, yes)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !yes {
+                    println!("[DRY RUN] Pass --yes to copy these rows.");
+                }
+            }
+            KgCommands::Normalize { vocabulary, yes } => {
+                if yes {
+                    let report = mempalace_rs::maintenance::apply_kg_normalize(&config)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let vocabulary = vocabulary.map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    });
+                    let plan = mempalace_rs::maintenance::plan_kg_normalize(&config, vocabulary)?;
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                    println!(
+                        "Plan saved to {}; pass --yes to apply it.",
+                        config
+                            .palace_dir()
+                            .join("kg")
+                            .join("normalize.json")
+                            .display()
+                    );
+                }
+            }
+        },
+        Commands::Rooms { action } => match action {
+            RoomsCommands::Propose {
+                wing,
+                sample,
+                seed,
+                max_rooms,
+            } => {
+                let plan = mempalace_rs::maintenance::propose_rooms(
+                    &config, &wing, sample, seed, max_rooms,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                println!(
+                    "Room set saved to {}; review it, then run `mempalace rooms apply --wing {} --yes`.",
+                    config.palace_dir().join("rooms").join(format!("{wing}.json")).display(),
+                    wing
+                );
+            }
+            RoomsCommands::Apply {
+                wing,
+                threshold,
+                from_rooms,
+                show,
+                yes,
+            } => {
+                let from_rooms = match from_rooms.as_deref() {
+                    None => Some(
+                        [
+                            "general",
+                            "technical",
+                            "architecture",
+                            "planning",
+                            "problems",
+                        ]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect::<std::collections::HashSet<_>>(),
+                    ),
+                    Some("all") => None,
+                    Some(raw) => Some(
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<std::collections::HashSet<_>>(),
+                    ),
+                };
+                let report = mempalace_rs::maintenance::apply_rooms(
+                    &config,
+                    &wing,
+                    threshold.unwrap_or(0.30),
+                    from_rooms,
+                    yes,
+                    show,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !yes {
+                    println!("[DRY RUN] Pass --yes to write the room changes.");
+                }
+            }
+        },
+        Commands::Audit {
+            json,
+            quiet,
+            fail_under,
+        } => {
+            if !quiet {
+                eprintln!("auditing palace organization…");
+            }
+            let report = mempalace_rs::palace_audit::audit_palace(&config)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Palace audit score: {}/100", report.overall_score);
+                println!("  wings: {}", report.wing_count);
+                println!("  memories: {}", report.memory_count);
+                for finding in &report.findings {
+                    println!(
+                        "  [{}] {}: {}",
+                        finding.severity, finding.dimension, finding.message
+                    );
+                    if let Some(command) = &finding.command {
+                        println!("    → {command}");
+                    }
+                }
+            }
+            if let Some(minimum) = fail_under {
+                if report.overall_score < minimum {
+                    eprintln!(
+                        "palace audit score {} is below required minimum {}",
+                        report.overall_score, minimum
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
         Commands::Prune {
             threshold,
             dry_run,
