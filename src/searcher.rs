@@ -25,6 +25,15 @@ pub struct Searcher {
     pub store: std::sync::Mutex<Option<VectorStorage>>,
 }
 
+fn vector_candidate_pool_size(n_results: usize, date_window_active: bool) -> usize {
+    let base = if date_window_active {
+        n_results.saturating_mul(15).min(500).max(n_results)
+    } else {
+        n_results.saturating_mul(3)
+    };
+    base.max(n_results)
+}
+
 impl Searcher {
     pub fn new(config: MempalaceConfig) -> Self {
         Searcher {
@@ -225,14 +234,17 @@ impl Searcher {
                 let Some(store) = store_guard.as_ref() else {
                     return Ok(vec![]);
                 };
-                let records = store.search_filtered_with_filters(
+                let date_window_active =
+                    filters.since_epoch.is_some() || filters.before_epoch.is_some();
+                let mut records = store.search_filtered_with_filters(
                     query,
                     wing.as_deref(),
                     room.as_deref(),
-                    n_results,
+                    vector_candidate_pool_size(n_results, date_window_active),
                     None,
                     Some(&filters),
                 )?;
+                records.truncate(n_results);
                 Ok(records.into_iter().map(HybridHit::from_vector).collect())
             }
             SearchStrategy::Union => {
@@ -241,14 +253,17 @@ impl Searcher {
                 let mut vector_records = Vec::new();
                 let mut query_vector = None;
                 if let Some(store) = store {
+                    let date_window_active =
+                        filters.since_epoch.is_some() || filters.before_epoch.is_some();
                     vector_records = store.search_filtered_with_filters(
                         query,
                         wing.as_deref(),
                         room.as_deref(),
-                        n_results,
+                        vector_candidate_pool_size(n_results, date_window_active),
                         None,
                         Some(&filters),
                     )?;
+                    vector_records.truncate(n_results);
                     query_vector = store.embed_single(query).ok();
                 }
 
