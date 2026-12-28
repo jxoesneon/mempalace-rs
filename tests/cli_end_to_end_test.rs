@@ -266,6 +266,23 @@ fn test_cli_p0_acceptance_end_to_end() {
     assert_eq!(memory_count(&palace, "ORPHAN_MARKER"), 0);
     assert!(total_memory_count(&palace) < before_dry);
 
+    // repair --backup writes a palace archive before rebuilding the vector index.
+    let repair = run_cli(&home, &palace, &["repair", "--backup"]);
+    assert_success(&repair, "repair --backup");
+    assert!(stdout_str(&repair).contains("Pre-repair backup written"));
+    let backup_dir = config_dir.join("backups");
+    let backup_path = fs::read_dir(&backup_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("zip"))
+        .expect("repair --backup did not create a zip archive");
+    let backup_file = fs::File::open(backup_path).unwrap();
+    let mut archive = zip::ZipArchive::new(backup_file).unwrap();
+    assert!(
+        archive.by_name("vectors.db").is_ok(),
+        "repair backup did not contain the palace vectors.db"
+    );
+
     // repair-status and integrity-check are read-only health commands.
     let repair_status = run_cli(&home, &palace, &["repair-status", "--json"]);
     assert_success(&repair_status, "repair-status");

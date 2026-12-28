@@ -1067,9 +1067,9 @@ async fn run_app(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            if do_backup && config.config_dir.exists() {
+            if do_backup && config.palace_dir().exists() {
                 let report = backups::create_backup(
-                    &config.config_dir,
+                    &config.palace_dir(),
                     &bdir,
                     Some(backups::DEFAULT_MAX_BACKUPS),
                 )?;
