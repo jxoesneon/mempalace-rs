@@ -51,6 +51,7 @@ fn key_to_i64(key: u64) -> Result<i64> {
 }
 
 /// Exact vector backend backed only by SQLite.
+#[derive(Debug)]
 pub struct SqliteExactBackend {
     db: Mutex<Connection>,
     dimensions: usize,
