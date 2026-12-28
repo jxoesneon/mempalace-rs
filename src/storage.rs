@@ -8,10 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn open_vector_storage(config: &MempalaceConfig) -> anyhow::Result<VectorStorage> {
-    VectorStorage::new(
-        config.config_dir.join("vectors.db"),
-        config.config_dir.join("vectors.usearch"),
-    )
+    VectorStorage::open_for_config(config)
 }
 
 /// Primary storage engine for managing structured Palace data and wings.
@@ -430,7 +427,7 @@ pub struct MemoryStack {
 
 impl MemoryStack {
     pub fn new(config: MempalaceConfig) -> Self {
-        let identity_path = config.config_dir.join("identity.txt");
+        let identity_path = config.identity_path();
         Self {
             l0: Layer0::new(Some(identity_path)),
             l1: Layer1::new(config.clone(), None),
@@ -513,7 +510,7 @@ impl MemoryStack {
         }
 
         vs.index = new_index;
-        vs.save_index(config.config_dir.join("vectors.usearch"))?;
+        vs.save_index_for_config(config)?;
 
         println!(
             "  ✓ Successfully repaired and re-indexed {} memories.",
@@ -524,6 +521,12 @@ impl MemoryStack {
 }
 
 impl Storage {
+    /// Opens the relational palace database resolved from `config`.
+    pub fn open_for_config(config: &MempalaceConfig) -> SqlResult<Self> {
+        let path = config.palace_db_path();
+        Self::new(&path.to_string_lossy())
+    }
+
     pub async fn repair(&self, config: &MempalaceConfig) -> Result<()> {
         let mut vs = open_vector_storage(config)?;
 
@@ -564,7 +567,7 @@ impl Storage {
         }
 
         vs.index = new_index;
-        vs.save_index(config.config_dir.join("vectors.usearch"))?;
+        vs.save_index_for_config(config)?;
 
         println!(
             "  ✓ Successfully repaired and re-indexed {} memories.",
@@ -1028,9 +1031,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_stack_async_methods() {
+        let temp_dir = tempfile::tempdir().unwrap();
         let invalid_config = MempalaceConfig {
             collection_name: "non_existent_collection_12345".to_string(),
-            ..Default::default()
+            ..MempalaceConfig::new(Some(temp_dir.path().to_path_buf()))
         };
         let mut stack = MemoryStack::new(invalid_config);
 
@@ -1118,11 +1122,11 @@ mod tests {
 
     #[test]
     fn test_repair_invalid_config() {
-        let _temp_dir = tempfile::tempdir().unwrap();
-        let config = MempalaceConfig {
-            config_dir: PathBuf::from("/nonexistent/path"),
-            ..Default::default()
-        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blocker = temp_dir.path().join("not_a_dir");
+        fs::write(&blocker, b"file").unwrap();
+        let config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()))
+            .with_palace_path(blocker.join("palace").to_string_lossy().into_owned());
         let storage = Storage::new(":memory:").unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(storage.repair(&config));
@@ -1146,13 +1150,12 @@ mod tests {
     #[tokio::test]
     async fn test_prune_empty_and_error_cases() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()));
+        let blocker = temp_dir.path().join("not_a_dir");
+        fs::write(&blocker, b"file").unwrap();
 
-        // Use a config that forces an error in open_vector_storage (e.g., non-existent base path)
-        let invalid_config = MempalaceConfig {
-            config_dir: PathBuf::from("/non/existent/path/that/will/fail"),
-            ..config.clone()
-        };
+        // Use a file-as-parent path that reliably fails on every OS
+        let invalid_config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()))
+            .with_palace_path(blocker.join("palace").to_string_lossy().into_owned());
 
         let storage = Storage::new(":memory:").unwrap();
         let result = storage

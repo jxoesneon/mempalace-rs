@@ -1,16 +1,29 @@
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::model::{RequestId, ServerJsonRpcMessage};
+use rmcp::service::{RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::Transport;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use tokio::io::{stdin, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex, Semaphore};
-use tracing::{error, span, warn, Level};
+use tracing::{error, span, warn, Instrument, Level};
 
 use crate::config::MempalaceConfig;
 use crate::dialect::Dialect;
@@ -350,16 +363,8 @@ fn fact_matches_as_of(valid_from: Option<&str>, valid_to: Option<&str>, as_of: &
 }
 
 impl McpServer {
-    fn vectors_db_path(&self) -> PathBuf {
-        self.config.config_dir.join("vectors.db")
-    }
-
-    fn vectors_index_path(&self) -> PathBuf {
-        self.config.config_dir.join("vectors.usearch")
-    }
-
     fn open_vectors_db_readonly(&self) -> Result<Option<Connection>> {
-        let path = self.vectors_db_path();
+        let path = self.config.vectors_db_path();
         if !path.exists() {
             return Ok(None);
         }
@@ -382,7 +387,7 @@ impl McpServer {
             }
         };
         if guard.is_none() {
-            let store = VectorStorage::new(self.vectors_db_path(), self.vectors_index_path())?;
+            let store = VectorStorage::open_for_config(&self.config)?;
             *guard = Some(store);
         }
         Ok(guard)
@@ -401,7 +406,8 @@ impl McpServer {
     }
 
     pub async fn new(config: MempalaceConfig) -> Result<Self> {
-        let _ = std::fs::create_dir_all(&config.config_dir);
+        let _ = fs::create_dir_all(&config.config_dir);
+        let _ = config.ensure_palace_dirs();
 
         let _ = tokio::task::spawn_blocking(|| {
             crate::embedder_factory::EmbedderFactory::get_embedder()
@@ -411,17 +417,14 @@ impl McpServer {
 
         let searcher = Arc::new(Searcher::new(config.clone()));
 
-        // Round 3 Fix: Auto-repair index on startup
+        // Round 3 Fix: Auto-repair index on startup using unified palace paths
         let vs_res = tokio::task::spawn_blocking({
             let config = config.clone();
             move || {
-                let mut vs = VectorStorage::new(
-                    config.config_dir.join("vectors.db"),
-                    config.config_dir.join("vectors.usearch"),
-                )?;
+                let mut vs = VectorStorage::open_for_config(&config)?;
                 let repaired = vs.auto_repair()?;
                 if repaired > 0 {
-                    vs.save_index(config.config_dir.join("vectors.usearch"))?;
+                    vs.save_index_for_config(&config)?;
                 }
                 Ok::<_, anyhow::Error>(())
             }
@@ -431,7 +434,7 @@ impl McpServer {
             warn!("Startup auto-repair failed (continuing): {}", e);
         }
 
-        let kg_path = config.config_dir.join("knowledge.db");
+        let kg_path = config.knowledge_db_path();
         let kg = KnowledgeGraph::new(kg_path.to_str().unwrap_or("knowledge.db"))?;
         if let Ok(conn) = Connection::open(&kg_path) {
             let _ = ensure_kg_schema(&conn);
@@ -439,8 +442,8 @@ impl McpServer {
 
         let mut pg = PalaceGraph::new();
 
-        // Round 2 Fix: Reload taxonomy from DB on startup
-        let vectors_db_path = config.config_dir.join("vectors.db");
+        // Round 2 Fix: Reload taxonomy from unified vectors DB on startup
+        let vectors_db_path = config.vectors_db_path();
         if vectors_db_path.exists() {
             let pg_conn = Connection::open(&vectors_db_path)?;
             let _ = pg.load_from_db(&pg_conn);
@@ -465,10 +468,11 @@ impl McpServer {
 
     #[cfg(test)]
     pub(crate) fn new_test(config: MempalaceConfig) -> Self {
-        let _ = std::fs::create_dir_all(&config.config_dir);
+        let _ = fs::create_dir_all(&config.config_dir);
+        let _ = config.ensure_palace_dirs();
         let searcher = Arc::new(Searcher::new(config.clone()));
-        let kg_path = config.config_dir.join("test_knowledge.db");
-        let kg = KnowledgeGraph::new(kg_path.to_str().unwrap_or("test_knowledge.db")).unwrap();
+        let kg_path = config.knowledge_db_path();
+        let kg = KnowledgeGraph::new(kg_path.to_str().unwrap_or("knowledge.db")).unwrap();
         if let Ok(conn) = Connection::open(&kg_path) {
             let _ = ensure_kg_schema(&conn);
         }
@@ -487,62 +491,21 @@ impl McpServer {
         }
     }
 
+    /// Serves MCP over stdio until the client disconnects.
+    ///
+    /// rmcp negotiates the lifecycle per client: pre-2026-07-28 clients open
+    /// with the `initialize` handshake (falling back to the newest handshake
+    /// revision if they ask for one we cannot serve that way), while
+    /// 2026-07-28 clients skip it and carry their version in per-request
+    /// `_meta`.
     pub async fn run(self) -> Result<()> {
-        let server = Arc::new(self);
-        let mut reader = BufReader::new(stdin());
-        let mut line = String::new();
-        const MAX_LINE_LENGTH: usize = 10 * 1024 * 1024; // 10MB limit
+        let (stdin, stdout) = rmcp::transport::stdio();
+        serve_until_closed(self, stdin, stdout, MAX_LINE_LENGTH).await
+    }
 
-        // Output channel to serialize writes to stdout
-        let (tx, mut rx) = mpsc::channel::<String>(100);
-
-        // Dedicated stdout writer task
-        tokio::spawn(async move {
-            let mut writer = tokio::io::BufWriter::new(tokio::io::stdout());
-            while let Some(msg) = rx.recv().await {
-                if let Err(e) = writer.write_all(msg.as_bytes()).await {
-                    error!("Stdout writer failed: {}", e);
-                    break;
-                }
-                let _ = writer.flush().await;
-            }
-        });
-
-        loop {
-            line.clear();
-            let mut limited_reader = (&mut reader).take(MAX_LINE_LENGTH as u64);
-            let bytes_read = limited_reader.read_line(&mut line).await?;
-
-            if bytes_read == 0 {
-                break;
-            }
-
-            if bytes_read >= MAX_LINE_LENGTH && !line.ends_with('\n') {
-                let resp = json_rpc_error_response(
-                    None,
-                    -32600,
-                    "Request too large or missing newline".to_string(),
-                );
-                let resp_json = serde_json::to_string(&resp)? + "\n";
-                let _ = tx.send(resp_json).await;
-
-                let mut dummy = Vec::new();
-                let _ = reader.read_until(b'\n', &mut dummy).await?;
-                continue;
-            }
-
-            let raw_line = line.clone();
-            let server_clone = Arc::clone(&server);
-            let tx_clone = tx.clone();
-            tokio::spawn(async move {
-                let _permit = server_clone.semaphore.acquire().await.ok();
-                if let Some(resp_json) = server_clone.process_json_rpc_line(&raw_line).await {
-                    let _ = tx_clone.send(resp_json + "\n").await;
-                }
-            });
-        }
-
-        Ok(())
+    /// The MCP tool catalogue, built once from its JSON definitions.
+    fn tools() -> &'static [Tool] {
+        &TOOLS
     }
 
     /// Process a single raw JSON-RPC 2.0 line and return an optional serialized
@@ -653,29 +616,14 @@ impl McpServer {
             }
         }
 
-        // Determine if this is a "heavy" tool call (embedding, re-indexing, etc.)
-        let is_heavy = match method.as_str() {
-            "tools/call" => req
+        let call_heavy = method == "tools/call"
+            && req
                 .params
                 .as_ref()
                 .and_then(|p| p["name"].as_str())
-                .is_some_and(|name| {
-                    matches!(
-                        name,
-                        "mempalace_add_drawer"
-                            | "mempalace_search"
-                            | "mempalace_check_duplicate"
-                            | "mempalace_prune"
-                            | "mempalace_checkpoint"
-                            | "mempalace_update_drawer"
-                            | "mempalace_reconnect"
-                    )
-                }),
-            _ => false,
-        };
+                .is_some_and(is_heavy);
 
-        let result = if is_heavy {
-            // Force heavy calls to blocking threads to avoid starving the main runtime
+        let result = if call_heavy {
             let self_clone = Arc::clone(self);
             let req_params = req.params.clone();
             tokio::task::spawn_blocking(move || {
@@ -744,376 +692,393 @@ impl McpServer {
     }
 
     fn handle_tools_list(&self) -> Result<Value> {
-        Ok(json!({
-            "tools": [
-                {
-                    "name": "mempalace_status",
-                    "description": "Get system status overview. Returns counts of all memory drawers (stored items), wings (top-level categories), rooms (sub-categories), the AAAK compression protocol version, and storage statistics.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_list_wings",
-                    "description": "List all wings (top-level memory categories) with their drawer counts.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_list_rooms",
-                    "description": "List all rooms (sub-categories) within a specific wing.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "wing": { "type": "string" }
-                        },
-                        "required": ["wing"]
-                    }
-                },
-                {
-                    "name": "mempalace_get_taxonomy",
-                    "description": "Get complete hierarchical taxonomy: wings -> rooms -> drawer counts.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_search",
-                    "description": "Search memories using semantic/vector similarity. Accepts 'limit' (upstream) or 'n_results' (legacy) and optional 'max_distance' cutoff.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string" },
-                            "wing": { "type": "string" },
-                            "room": { "type": "string" },
-                            "limit": { "type": "integer", "default": 5, "minimum": 1, "maximum": 100 },
-                            "n_results": { "type": "integer", "default": 5, "description": "Legacy alias for 'limit'" },
-                            "max_distance": { "type": "number", "description": "Optional cosine distance cutoff (0=identical, 2=opposite)" }
-                        },
-                        "required": ["query"]
-                    }
-                },
-                {
-                    "name": "mempalace_check_duplicate",
-                    "description": "Check if similar content already exists before storing. Accepts 'content' (upstream) or 'text' (legacy).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "content": { "type": "string", "description": "Content to check for duplicates" },
-                            "text": { "type": "string", "description": "Legacy alias for 'content'" },
-                            "threshold": { "type": "number", "default": 0.9 }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_get_aaak_spec",
-                    "description": "Get the AAAK (Agent-to-Agent Knowledge) protocol specification.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_traverse",
-                    "description": "Walk the palace graph starting from a room. Upstream canonical name (alias for mempalace_traverse_graph).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "start_room": { "type": "string" },
-                            "max_hops": { "type": "integer", "default": 2 }
-                        },
-                        "required": ["start_room"]
-                    }
-                },
-                {
-                    "name": "mempalace_traverse_graph",
-                    "description": "Traverse the memory palace graph starting from a specific room. Legacy alias for mempalace_traverse.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "start_room": { "type": "string" },
-                            "max_hops": { "type": "integer", "default": 2 }
-                        },
-                        "required": ["start_room"]
-                    }
-                },
-                {
-                    "name": "mempalace_find_tunnels",
-                    "description": "Find connection tunnels (bridges) between otherwise disconnected memory rooms.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_graph_stats",
-                    "description": "Get statistics about the palace graph structure.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_add_drawer",
-                    "description": "Store verbatim (exact) content in a memory drawer.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "content": { "type": "string" },
-                            "wing": { "type": "string" },
-                            "room": { "type": "string" },
-                            "source_file": { "type": "string" },
-                            "added_by": { "type": "string" },
-                            "created_by": { "type": "string", "description": "Alias for 'added_by'" },
-                            "from_agent": { "type": "string", "description": "Alias for 'added_by'" }
-                        },
-                        "required": ["content"]
-                    }
-                },
-                {
-                    "name": "mempalace_get_drawer",
-                    "description": "Fetch a single drawer by ID — returns full content and metadata.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "drawer_id": { "type": ["string", "integer"], "description": "ID of the drawer to fetch" },
-                            "memory_id": { "type": "integer", "description": "Legacy alias for 'drawer_id'" }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_get_drawers",
-                    "description": "Fetch many drawers by ID in one call (1 to 500 IDs). Missing IDs are returned as error entries in 'results' and counted in 'errors'.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "drawer_ids": {
-                                "type": "array",
-                                "items": { "type": ["string", "integer"] },
-                                "description": "One or more drawer IDs to fetch (max 500)"
-                            }
-                        },
-                        "required": ["drawer_ids"]
-                    }
-                },
-                {
-                    "name": "mempalace_list_drawers",
-                    "description": "List drawers with pagination and optional wing/room and since/before date filters.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "wing": { "type": "string" },
-                            "room": { "type": "string" },
-                            "since": { "type": "string", "description": "Inclusive ISO date/datetime lower bound" },
-                            "before": { "type": "string", "description": "Exclusive ISO date/datetime upper bound" },
-                            "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 100 },
-                            "offset": { "type": "integer", "default": 0, "minimum": 0 },
-                            "sort": { "type": "string", "enum": ["storage", "recent"], "default": "storage" },
-                            "include_content": { "type": "boolean", "default": false }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_update_drawer",
-                    "description": "Update an existing drawer's content and/or metadata (wing, room). Re-indexes embeddings when content changes.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "drawer_id": { "type": ["string", "integer"], "description": "ID of the drawer to update" },
-                            "memory_id": { "type": "integer", "description": "Legacy alias for 'drawer_id'" },
-                            "content": { "type": "string" },
-                            "wing": { "type": "string" },
-                            "room": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_delete_drawer",
-                    "description": "Permanently delete a memory drawer by ID. Accepts 'drawer_id' (string or integer, upstream) or 'memory_id' (integer, legacy).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "drawer_id": { "type": ["string", "integer"], "description": "ID of the drawer to delete" },
-                            "memory_id": { "type": "integer", "description": "Legacy alias for 'drawer_id'" }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_delete_drawers",
-                    "description": "Bulk-delete 1 to 500 drawers by ID. Missing or protected IDs are reported in 'results' and counted in 'errors'.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "drawer_ids": {
-                                "type": "array",
-                                "items": { "type": ["string", "integer"] },
-                                "description": "One or more drawer IDs to delete (max 500)"
-                            }
-                        },
-                        "required": ["drawer_ids"]
-                    }
-                },
-                {
-                    "name": "mempalace_delete_by_source",
-                    "description": "Bulk-delete every non-protected drawer matching an exact source_file. Returns a dry-run preview by default; pass dry_run=false to commit.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "source_file": { "type": "string" },
-                            "dry_run": { "type": "boolean", "default": true }
-                        },
-                        "required": ["source_file"]
-                    }
-                },
-                {
-                    "name": "mempalace_kg_query",
-                    "description": "Query the Knowledge Graph for relationships involving a specific entity, with optional point-in-time 'as_of' filter.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "entity": { "type": "string" },
-                            "as_of": { "type": "string", "description": "Date/datetime filter (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)" },
-                            "direction": { "type": "string", "enum": ["incoming", "outgoing", "both"], "default": "both" }
-                        },
-                        "required": ["entity"]
-                    }
-                },
-                {
-                    "name": "mempalace_kg_add",
-                    "description": "Assert a new fact into the Knowledge Graph with optional temporal validity and provenance fields.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "subject": { "type": "string" },
-                            "predicate": { "type": "string" },
-                            "object": { "type": "string" },
-                            "valid_from": { "type": "string" },
-                            "valid_to": { "type": "string" },
-                            "confidence": { "type": "number", "default": 1.0 },
-                            "source_closet": { "type": "string" },
-                            "source_file": { "type": "string" },
-                            "source_drawer_id": { "type": "string" }
-                        },
-                        "required": ["subject", "predicate", "object"]
-                    }
-                },
-                {
-                    "name": "mempalace_kg_invalidate",
-                    "description": "Mark an active Knowledge Graph triple as ended without deleting it.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "subject": { "type": "string" },
-                            "predicate": { "type": "string" },
-                            "object": { "type": "string" },
-                            "ended": { "type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (default: today UTC)" }
-                        },
-                        "required": ["subject", "predicate", "object"]
-                    }
-                },
-                {
-                    "name": "mempalace_kg_supersede",
-                    "description": "Atomically replace a fact with its successor at a shared boundary instant.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "subject": { "type": "string" },
-                            "predicate": { "type": "string" },
-                            "old_object": { "type": "string" },
-                            "new_object": { "type": "string" },
-                            "at": { "type": "string", "description": "Boundary instant (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, defaults to now UTC)" }
-                        },
-                        "required": ["subject", "predicate", "old_object", "new_object"]
-                    }
-                },
-                {
-                    "name": "mempalace_kg_timeline",
-                    "description": "Chronological timeline of Knowledge Graph assertions with optional entity filter and pagination.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "entity": { "type": "string" },
-                            "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 100 },
-                            "offset": { "type": "integer", "default": 0, "minimum": 0 }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_kg_stats",
-                    "description": "Get Knowledge Graph statistics: entities, triples, current vs expired facts.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "mempalace_diary_write",
-                    "description": "Write an entry to an agent's chronological journal (diary). Accepts 'agent_name'/'agent' and 'entry'/'content'/'summary'.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "agent_name": { "type": "string", "description": "Agent name (upstream canonical)" },
-                            "agent": { "type": "string", "description": "Legacy alias for 'agent_name'" },
-                            "entry": { "type": "string", "description": "Diary entry text (upstream canonical)" },
-                            "content": { "type": "string", "description": "Alias for 'entry'" },
-                            "topic": { "type": "string" },
-                            "wing": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_diary_read",
-                    "description": "Read recent entries from an agent's chronological journal. Accepts 'agent_name' or legacy 'agent'.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "agent_name": { "type": "string", "description": "Agent name (upstream canonical)" },
-                            "agent": { "type": "string", "description": "Legacy alias for 'agent_name'" },
-                            "last_n": { "type": "integer", "default": 5 },
-                            "wing": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_prune",
-                    "description": "Semantic deduplication. Finds and merges similar memories.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "threshold": { "type": "number", "default": 0.85 },
-                            "dry_run": { "type": "boolean", "default": true },
-                            "wing": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "mempalace_checkpoint",
-                    "description": "Save a whole session in one call: semantic-dedups each item, files non-duplicates as drawers, then writes one diary entry.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "items": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "wing": { "type": "string" },
-                                        "room": { "type": "string" },
-                                        "content": { "type": "string" },
-                                        "text": { "type": "string", "description": "Legacy alias for 'content'" }
-                                    },
-                                    "required": ["wing", "room"]
-                                }
-                            },
-                            "diary": { "type": "object" },
-                            "dedup_threshold": { "type": "number", "default": 0.9 },
-                            "added_by": { "type": "string" },
-                            "created_by": { "type": "string" },
-                            "from_agent": { "type": "string" }
-                        },
-                        "required": ["items"]
-                    }
-                },
-                {
-                    "name": "mempalace_reconnect",
-                    "description": "Force reconnect to the palace database and HNSW index, repairing any externally inserted SQLite rows and reloading graph taxonomy.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                }
-            ]
-        }))
+        Ok(json!({ "tools": Self::tools() }))
     }
+}
 
+static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    serde_json::from_value(json!([
+        {
+            "name": "mempalace_status",
+            "description": "Get system status overview. Returns counts of all memory drawers (stored items), wings (top-level categories), rooms (sub-categories), the AAAK compression protocol version, and storage statistics.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_list_wings",
+            "description": "List all wings (top-level memory categories) with their drawer counts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_list_rooms",
+            "description": "List all rooms (sub-categories) within a specific wing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wing": { "type": "string" }
+                },
+                "required": ["wing"]
+            }
+        },
+        {
+            "name": "mempalace_get_taxonomy",
+            "description": "Get complete hierarchical taxonomy: wings -> rooms -> drawer counts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_search",
+            "description": "Search memories using semantic/vector similarity. Accepts 'limit' (upstream) or 'n_results' (legacy) and optional 'max_distance' cutoff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "wing": { "type": "string" },
+                    "room": { "type": "string" },
+                    "limit": { "type": "integer", "default": 5, "minimum": 1, "maximum": 100 },
+                    "n_results": { "type": "integer", "default": 5, "description": "Legacy alias for 'limit'" },
+                    "max_distance": { "type": "number", "description": "Optional cosine distance cutoff (0=identical, 2=opposite)" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "mempalace_check_duplicate",
+            "description": "Check if similar content already exists before storing. Accepts 'content' (upstream) or 'text' (legacy).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Content to check for duplicates" },
+                    "text": { "type": "string", "description": "Legacy alias for 'content'" },
+                    "threshold": { "type": "number", "default": 0.9 }
+                }
+            }
+        },
+        {
+            "name": "mempalace_get_aaak_spec",
+            "description": "Get the AAAK (Agent-to-Agent Knowledge) protocol specification.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_traverse",
+            "description": "Walk the palace graph starting from a room. Upstream canonical name (alias for mempalace_traverse_graph).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "start_room": { "type": "string" },
+                    "max_hops": { "type": "integer", "default": 2 }
+                },
+                "required": ["start_room"]
+            }
+        },
+        {
+            "name": "mempalace_traverse_graph",
+            "description": "Traverse the memory palace graph starting from a specific room. Legacy alias for mempalace_traverse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "start_room": { "type": "string" },
+                    "max_hops": { "type": "integer", "default": 2 }
+                },
+                "required": ["start_room"]
+            }
+        },
+        {
+            "name": "mempalace_find_tunnels",
+            "description": "Find connection tunnels (bridges) between otherwise disconnected memory rooms.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_graph_stats",
+            "description": "Get statistics about the palace graph structure.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_add_drawer",
+            "description": "Store verbatim (exact) content in a memory drawer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" },
+                    "wing": { "type": "string" },
+                    "room": { "type": "string" },
+                    "source_file": { "type": "string" },
+                    "added_by": { "type": "string" },
+                    "created_by": { "type": "string", "description": "Alias for 'added_by'" },
+                    "from_agent": { "type": "string", "description": "Alias for 'added_by'" }
+                },
+                "required": ["content"]
+            }
+        },
+        {
+            "name": "mempalace_get_drawer",
+            "description": "Fetch a single drawer by ID — returns full content and metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "drawer_id": { "type": ["string", "integer"], "description": "ID of the drawer to fetch" },
+                    "memory_id": { "type": "integer", "description": "Legacy alias for 'drawer_id'" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_get_drawers",
+            "description": "Fetch many drawers by ID in one call (1 to 500 IDs). Missing IDs are returned as error entries in 'results' and counted in 'errors'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "drawer_ids": {
+                        "type": "array",
+                        "items": { "type": ["string", "integer"] },
+                        "description": "One or more drawer IDs to fetch (max 500)"
+                    }
+                },
+                "required": ["drawer_ids"]
+            }
+        },
+        {
+            "name": "mempalace_list_drawers",
+            "description": "List drawers with pagination and optional wing/room and since/before date filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wing": { "type": "string" },
+                    "room": { "type": "string" },
+                    "since": { "type": "string", "description": "Inclusive ISO date/datetime lower bound" },
+                    "before": { "type": "string", "description": "Exclusive ISO date/datetime upper bound" },
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 100 },
+                    "offset": { "type": "integer", "default": 0, "minimum": 0 },
+                    "sort": { "type": "string", "enum": ["storage", "recent"], "default": "storage" },
+                    "include_content": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "mempalace_update_drawer",
+            "description": "Update an existing drawer's content and/or metadata (wing, room). Re-indexes embeddings when content changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "drawer_id": { "type": ["string", "integer"], "description": "ID of the drawer to update" },
+                    "memory_id": { "type": "integer", "description": "Legacy alias for 'drawer_id'" },
+                    "content": { "type": "string" },
+                    "wing": { "type": "string" },
+                    "room": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_delete_drawer",
+            "description": "Permanently delete a memory drawer by ID. Accepts 'drawer_id' (string or integer, upstream) or 'memory_id' (integer, legacy).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "drawer_id": { "type": ["string", "integer"], "description": "ID of the drawer to delete" },
+                    "memory_id": { "type": "integer", "description": "Legacy alias for 'drawer_id'" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_delete_drawers",
+            "description": "Bulk-delete 1 to 500 drawers by ID. Missing or protected IDs are reported in 'results' and counted in 'errors'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "drawer_ids": {
+                        "type": "array",
+                        "items": { "type": ["string", "integer"] },
+                        "description": "One or more drawer IDs to delete (max 500)"
+                    }
+                },
+                "required": ["drawer_ids"]
+            }
+        },
+        {
+            "name": "mempalace_delete_by_source",
+            "description": "Bulk-delete every non-protected drawer matching an exact source_file. Returns a dry-run preview by default; pass dry_run=false to commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_file": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": true }
+                },
+                "required": ["source_file"]
+            }
+        },
+        {
+            "name": "mempalace_kg_query",
+            "description": "Query the Knowledge Graph for relationships involving a specific entity, with optional point-in-time 'as_of' filter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string" },
+                    "as_of": { "type": "string", "description": "Date/datetime filter (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)" },
+                    "direction": { "type": "string", "enum": ["incoming", "outgoing", "both"], "default": "both" }
+                },
+                "required": ["entity"]
+            }
+        },
+        {
+            "name": "mempalace_kg_add",
+            "description": "Assert a new fact into the Knowledge Graph with optional temporal validity and provenance fields.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "predicate": { "type": "string" },
+                    "object": { "type": "string" },
+                    "valid_from": { "type": "string" },
+                    "valid_to": { "type": "string" },
+                    "confidence": { "type": "number", "default": 1.0 },
+                    "source_closet": { "type": "string" },
+                    "source_file": { "type": "string" },
+                    "source_drawer_id": { "type": "string" }
+                },
+                "required": ["subject", "predicate", "object"]
+            }
+        },
+        {
+            "name": "mempalace_kg_invalidate",
+            "description": "Mark an active Knowledge Graph triple as ended without deleting it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "predicate": { "type": "string" },
+                    "object": { "type": "string" },
+                    "ended": { "type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (default: today UTC)" }
+                },
+                "required": ["subject", "predicate", "object"]
+            }
+        },
+        {
+            "name": "mempalace_kg_supersede",
+            "description": "Atomically replace a fact with its successor at a shared boundary instant.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "predicate": { "type": "string" },
+                    "old_object": { "type": "string" },
+                    "new_object": { "type": "string" },
+                    "at": { "type": "string", "description": "Boundary instant (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, defaults to now UTC)" }
+                },
+                "required": ["subject", "predicate", "old_object", "new_object"]
+            }
+        },
+        {
+            "name": "mempalace_kg_timeline",
+            "description": "Chronological timeline of Knowledge Graph assertions with optional entity filter and pagination.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string" },
+                    "limit": { "type": "integer", "default": 100, "minimum": 1, "maximum": 100 },
+                    "offset": { "type": "integer", "default": 0, "minimum": 0 }
+                }
+            }
+        },
+        {
+            "name": "mempalace_kg_stats",
+            "description": "Get Knowledge Graph statistics: entities, triples, current vs expired facts.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mempalace_diary_write",
+            "description": "Write an entry to an agent's chronological journal (diary). Accepts 'agent_name'/'agent' and 'entry'/'content'/'summary'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_name": { "type": "string", "description": "Agent name (upstream canonical)" },
+                    "agent": { "type": "string", "description": "Legacy alias for 'agent_name'" },
+                    "entry": { "type": "string", "description": "Diary entry text (upstream canonical)" },
+                    "content": { "type": "string", "description": "Alias for 'entry'" },
+                    "topic": { "type": "string" },
+                    "wing": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_diary_read",
+            "description": "Read recent entries from an agent's chronological journal. Accepts 'agent_name' or legacy 'agent'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_name": { "type": "string", "description": "Agent name (upstream canonical)" },
+                    "agent": { "type": "string", "description": "Legacy alias for 'agent_name'" },
+                    "last_n": { "type": "integer", "default": 5 },
+                    "wing": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_prune",
+            "description": "Semantic deduplication. Finds and merges similar memories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threshold": { "type": "number", "default": 0.85 },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "wing": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "mempalace_checkpoint",
+            "description": "Save a whole session in one call: semantic-dedups each item, files non-duplicates as drawers, then writes one diary entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "wing": { "type": "string" },
+                                "room": { "type": "string" },
+                                "content": { "type": "string" },
+                                "text": { "type": "string", "description": "Legacy alias for 'content'" }
+                            },
+                            "required": ["wing", "room"]
+                        }
+                    },
+                    "diary": { "type": "object" },
+                    "dedup_threshold": { "type": "number", "default": 0.9 },
+                    "added_by": { "type": "string" },
+                    "created_by": { "type": "string" },
+                    "from_agent": { "type": "string" }
+                },
+                "required": ["items"]
+            }
+        },
+        {
+            "name": "mempalace_reconnect",
+            "description": "Force reconnect to the palace database and HNSW index, repairing any externally inserted SQLite rows and reloading graph taxonomy.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ]))
+    .expect("built-in tool definitions are valid MCP tools")
+});
+
+impl McpServer {
     pub async fn handle_tools_call(&self, params: Option<Value>) -> Result<Value> {
         let params = params.ok_or_else(|| anyhow!("Missing params"))?;
         let name = params["name"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing tool name"))?;
         let args = params.get("arguments").unwrap_or(&Value::Null);
+        let tool_result = self.dispatch_tool(name, args).await?;
 
-        let tool_result = match name {
+        // Wrap in MCP-compliant content format
+        Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string(&tool_result)?
+            }]
+        }))
+    }
+
+    /// Runs the named tool and returns its raw (unwrapped) JSON result.
+    async fn dispatch_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        match name {
             "mempalace_status" => self.mempalace_status().await,
             "mempalace_list_wings" => self.mempalace_list_wings().await,
             "mempalace_list_rooms" => self.mempalace_list_rooms(args).await,
@@ -1145,15 +1110,7 @@ impl McpServer {
             "mempalace_checkpoint" => self.mempalace_checkpoint(args).await,
             "mempalace_reconnect" => self.mempalace_reconnect().await,
             _ => Err(anyhow!("Unknown tool: {}", name)),
-        }?;
-
-        // Wrap in MCP-compliant content format
-        Ok(json!({
-            "content": [{
-                "type": "text",
-                "text": serde_json::to_string(&tool_result)?
-            }]
-        }))
+        }
     }
 
     pub async fn mempalace_status(&self) -> Result<Value> {
@@ -1724,7 +1681,7 @@ impl McpServer {
                     .index
                     .add(id as u64, &vector)
                     .map_err(|e| anyhow!("usearch add failed: {e}"))?;
-                store.save_index(self.vectors_index_path())?;
+                store.save_index_for_config(&self.config)?;
             } else {
                 store.db.execute(
                     "UPDATE memories SET wing = ?1, room = ?2 WHERE id = ?3",
@@ -1849,7 +1806,7 @@ impl McpServer {
             }
 
             if deleted > 0 {
-                store.save_index(self.vectors_index_path())?;
+                store.save_index_for_config(&self.config)?;
             }
         }
 
@@ -1959,7 +1916,7 @@ impl McpServer {
                 }
             }
             if deleted > 0 {
-                store.save_index(self.vectors_index_path())?;
+                store.save_index_for_config(&self.config)?;
             }
         }
 
@@ -2442,7 +2399,7 @@ impl McpServer {
         let content = extract_alias_str(args, &["entry", "content", "summary"])
             .ok_or_else(|| anyhow!("Missing entry (or alias content/summary)"))?;
 
-        diary::write_diary(&agent, content)?;
+        diary::write_diary_for_config(&self.config, &agent, content)?;
 
         let mut resp = json!({ "status": "success", "agent": agent, "agent_name": agent });
         if let Some(topic) = args.get("topic").and_then(|v| v.as_str()) {
@@ -2463,7 +2420,7 @@ impl McpServer {
         // enforces, or a caller who never learns the tagged form gets an empty
         // result for entries that do exist.
         let agent = tag_via_mcp(agent_input);
-        let entries = diary::read_diary(&agent, last_n)?;
+        let entries = diary::read_diary_for_config(&self.config, &agent, last_n)?;
         Ok(json!({ "entries": entries }))
     }
 
@@ -2472,7 +2429,6 @@ impl McpServer {
         let dry_run = args["dry_run"].as_bool().unwrap_or(true);
         let wing = args["wing"].as_str().map(|s| s.to_string());
 
-        let storage_path = self.config.config_dir.join("palace.db");
         let config = self.config.clone();
 
         let report = tokio::task::spawn_blocking(move || {
@@ -2481,8 +2437,7 @@ impl McpServer {
                 .build()?;
 
             rt.block_on(async {
-                let storage =
-                    crate::storage::Storage::new(storage_path.to_str().unwrap_or("palace.db"))?;
+                let storage = crate::storage::Storage::open_for_config(&config)?;
                 storage
                     .prune_memories(&config, threshold, dry_run, wing)
                     .await
@@ -2589,10 +2544,10 @@ impl McpServer {
             // Drop cached store so external SQLite/HNSW changes are reloaded cleanly.
             *guard = None;
 
-            let mut fresh = VectorStorage::new(self.vectors_db_path(), self.vectors_index_path())?;
+            let mut fresh = VectorStorage::open_for_config(&self.config)?;
             let repaired = fresh.auto_repair()?;
             if repaired > 0 {
-                fresh.save_index(self.vectors_index_path())?;
+                fresh.save_index_for_config(&self.config)?;
             }
             let total = fresh.memory_count().unwrap_or(0);
             let idx_size = fresh.index_size();
@@ -2633,7 +2588,7 @@ impl McpServer {
     }
 
     async fn wal_log(&self, operation: &str, params: Value) {
-        let wal_dir = self.config.config_dir.join("wal");
+        let wal_dir = self.config.wal_dir();
         let _ = fs::create_dir_all(&wal_dir);
         let wal_file = wal_dir.join("write_log.jsonl");
 
@@ -2644,6 +2599,7 @@ impl McpServer {
         });
 
         if let Ok(line) = serde_json::to_string(&entry) {
+            use tokio::io::AsyncWriteExt;
             if let Ok(mut file) = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -2663,6 +2619,312 @@ pub async fn run_mcp_server() -> Result<()> {
     server.run().await
 }
 
+/// Upper bound on a single newline-delimited message from the client.
+const MAX_LINE_LENGTH: usize = 10 * 1024 * 1024; // 10MB limit
+
+/// Tools that embed or scan the vector store ("heavy" calls).
+fn is_heavy(name: &str) -> bool {
+    matches!(
+        name,
+        "mempalace_add_drawer"
+            | "mempalace_search"
+            | "mempalace_check_duplicate"
+            | "mempalace_prune"
+            | "mempalace_checkpoint"
+            | "mempalace_update_drawer"
+            | "mempalace_reconnect"
+    )
+}
+
+/// rmcp adapter for [`McpServer`]. Holding it in an `Arc` lets heavy tool
+/// calls move onto blocking threads.
+#[derive(Clone)]
+struct McpHandler(Arc<McpServer>);
+
+impl ServerHandler for McpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("mempalace-rs", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(McpServer::tools().to_vec()))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        McpServer::tools()
+            .iter()
+            .find(|tool| tool.name == name)
+            .cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let name = request.name.to_string();
+        if self.get_tool(&name).is_none() {
+            return Err(McpError::invalid_params(
+                format!("Unknown tool: {}", name),
+                None,
+            ));
+        }
+        let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
+        let server = Arc::clone(&self.0);
+        let span = span!(Level::INFO, "mcp_request", tool = %name);
+
+        let result = async {
+            // Round 3 Fix: backpressure on concurrent tool calls
+            let _permit = server.semaphore.acquire().await.ok();
+            if is_heavy(&name) {
+                // Force heavy calls to blocking threads to avoid starving the main runtime
+                let server = Arc::clone(&server);
+                let name = name.clone();
+                tokio::task::spawn_blocking(move || {
+                    let rt = tokio::runtime::Handle::current();
+                    rt.block_on(server.dispatch_tool(&name, &args))
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("Blocking task panicked: {}", e)))
+            } else {
+                server.dispatch_tool(&name, &args).await
+            }
+        }
+        .instrument(span)
+        .await;
+
+        // Tool failures go back as `isError` results so the model can see
+        // them; only protocol problems (e.g. an unknown tool) are JSON-RPC errors.
+        let result = match result {
+            Ok(value) => {
+                let text = serde_json::to_string(&value)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Err(e) => {
+                error!("Tool error ({}): {}", name, e);
+                CallToolResult::error(vec![ContentBlock::text(e.to_string())])
+            }
+        };
+        Ok(result.into())
+    }
+}
+
+/// How much of each line is kept for recovering the `id` of an oversized request.
+const ID_SALVAGE_PREFIX: usize = 64 * 1024;
+
+/// Serves `server` over a line-delimited byte stream until the client leaves.
+///
+/// Input ending before any client lifecycle starts is a clean exit: rmcp
+/// reports it as [`ServerInitializeError::ConnectionClosed`], which in rmcp
+/// 3.10.0 arises only while waiting for the first lifecycle-selecting message
+/// (an `initialize` request, or a request carrying complete inline metadata).
+/// That is a host starting the server and then shutting it down unused, not a
+/// failure. Every other initialisation error still propagates.
+async fn serve_until_closed<R, W>(
+    server: McpServer,
+    read: R,
+    write: W,
+    max_line: usize,
+) -> Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let service = match McpHandler(Arc::new(server))
+        .serve(line_limited_transport(read, write, max_line))
+        .await
+    {
+        Ok(service) => service,
+        Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    service.waiting().await?;
+    Ok(())
+}
+
+fn line_limited_transport<R, W>(read: R, write: W, max_line: usize) -> LineLimitedTransport<R, W>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let (oversized_tx, oversized) = mpsc::unbounded_channel();
+    let reader = LineLimitedReader::new(read, max_line, oversized_tx);
+    LineLimitedTransport {
+        inner: AsyncRwTransport::new_server(reader, write),
+        oversized,
+        max_line,
+    }
+}
+
+/// rmcp's stdio transport plus replies to the oversized lines that
+/// [`LineLimitedReader`] drops, so the session survives them and the client's
+/// pending request fails promptly instead of hanging.
+struct LineLimitedTransport<R: AsyncRead + Unpin, W: AsyncWrite> {
+    inner: AsyncRwTransport<RoleServer, LineLimitedReader<R>, W>,
+    /// The salvaged `id` (if any) of each dropped line.
+    oversized: mpsc::UnboundedReceiver<Option<RequestId>>,
+    max_line: usize,
+}
+
+impl<R, W> Transport<RoleServer> for LineLimitedTransport<R, W>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    type Error = io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        loop {
+            // `AsyncRwTransport::receive` is cancellation-safe: a partly read
+            // line is kept for the next call.
+            tokio::select! {
+                Some(id) = self.oversized.recv() => {
+                    warn!("Rejected an MCP message over {} bytes", self.max_line);
+                    let error = McpError::invalid_request(
+                        format!("Request too large: messages are limited to {} bytes", self.max_line),
+                        None,
+                    );
+                    if self.inner.send(ServerJsonRpcMessage::error(error, id)).await.is_err() {
+                        return None;
+                    }
+                }
+                message = self.inner.receive() => return message,
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
+    }
+}
+
+/// Drops any line longer than `max` bytes before it reaches rmcp.
+///
+/// rmcp's stdio transport buffers whole lines with no size cap. Past the cap,
+/// this stops passing bytes through and replaces the first excess byte with a
+/// NUL, so rmcp sees a capped, unparsable line and ignores it. When the line's
+/// newline arrives, the request `id` salvaged from its start is sent on
+/// `oversized` for [`LineLimitedTransport`] to answer.
+struct LineLimitedReader<R> {
+    inner: R,
+    max: usize,
+    since_newline: usize,
+    /// The start of the current line, for [`salvage_request_id`].
+    prefix: Vec<u8>,
+    discarding: bool,
+    oversized: mpsc::UnboundedSender<Option<RequestId>>,
+}
+
+impl<R> LineLimitedReader<R> {
+    fn new(inner: R, max: usize, oversized: mpsc::UnboundedSender<Option<RequestId>>) -> Self {
+        Self {
+            inner,
+            max,
+            since_newline: 0,
+            prefix: Vec::new(),
+            discarding: false,
+            oversized,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for LineLimitedReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let start = buf.filled().len();
+        loop {
+            std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+            let end = buf.filled().len();
+            if end == start {
+                return Poll::Ready(Ok(())); // EOF
+            }
+
+            // Compact the bytes just read in place, dropping discarded ones.
+            let filled = buf.filled_mut();
+            let mut kept = start;
+            for i in start..end {
+                let byte = filled[i];
+                if byte == b'\n' {
+                    if this.discarding {
+                        this.discarding = false;
+                        let _ = this.oversized.send(salvage_request_id(&this.prefix));
+                    }
+                    this.since_newline = 0;
+                    this.prefix.clear();
+                    filled[kept] = byte;
+                    kept += 1;
+                } else if !this.discarding {
+                    this.since_newline += 1;
+                    if this.since_newline > this.max {
+                        this.discarding = true;
+                        filled[kept] = 0;
+                    } else {
+                        if this.prefix.len() < ID_SALVAGE_PREFIX {
+                            this.prefix.push(byte);
+                        }
+                        filled[kept] = byte;
+                    }
+                    kept += 1;
+                }
+            }
+            buf.set_filled(kept);
+            // Reporting zero bytes would read as EOF, so keep going until
+            // something survives.
+            if kept > start {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
+/// Recovers the top-level `"id"` from the start of a JSON-RPC message that may
+/// be cut off, so an error about it can still be matched to the request.
+fn salvage_request_id(prefix: &[u8]) -> Option<RequestId> {
+    fn skip_ws(rest: &[u8]) -> &[u8] {
+        let n = rest
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count();
+        &rest[n..]
+    }
+    fn next_value<T: serde::de::DeserializeOwned>(rest: &mut &[u8]) -> Option<T> {
+        let input: &[u8] = rest;
+        let mut values = serde_json::Deserializer::from_slice(input).into_iter::<T>();
+        let value = values.next()?.ok()?;
+        *rest = &input[values.byte_offset()..];
+        Some(value)
+    }
+
+    let mut rest = skip_ws(prefix).strip_prefix(b"{")?;
+    loop {
+        let key: String = next_value(&mut rest)?;
+        rest = skip_ws(rest).strip_prefix(b":")?;
+        if key == "id" {
+            return next_value(&mut rest);
+        }
+        next_value::<serde::de::IgnoredAny>(&mut rest)?;
+        rest = skip_ws(rest).strip_prefix(b",")?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2673,57 +2935,265 @@ mod tests {
         (config, temp_dir)
     }
 
-    fn make_request(method: &str, params: Option<Value>, id: Option<Value>) -> JsonRpcRequest {
-        JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            method: method.to_string(),
-            params,
-            id,
+    /// A raw newline-delimited JSON-RPC client wired to a served [`McpHandler`].
+    struct WireClient {
+        reader: tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        _palace: tempfile::TempDir,
+    }
+
+    impl WireClient {
+        fn start() -> Self {
+            Self::start_with_line_limit(MAX_LINE_LENGTH)
+        }
+
+        fn start_with_line_limit(max_line: usize) -> Self {
+            let (config, palace) = setup_test();
+            let handler = McpHandler(Arc::new(McpServer::new_test(config)));
+            let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_io);
+            let transport = line_limited_transport(server_read, server_write, max_line);
+            tokio::spawn(async move {
+                if let Ok(service) = handler.serve(transport).await {
+                    let _ = service.waiting().await;
+                }
+            });
+            let (reader, writer) = tokio::io::split(client_io);
+            Self {
+                reader: tokio::io::BufReader::new(reader),
+                writer,
+                _palace: palace,
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            use tokio::io::AsyncWriteExt;
+            let line = serde_json::to_string(&message).unwrap() + "\n";
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+        }
+
+        async fn request(&mut self, message: Value) -> Value {
+            use tokio::io::AsyncBufReadExt;
+            self.send(message).await;
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        /// Runs the pre-2026-07-28 `initialize` handshake and returns its result.
+        async fn initialize(&mut self, protocol_version: &str) -> Value {
+            let resp = self
+                .request(json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "clientInfo": { "name": "legacy-client", "version": "0.0.1" }
+                    }
+                }))
+                .await;
+            self.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+                .await;
+            resp["result"].clone()
         }
     }
 
-    #[tokio::test]
-    async fn test_handle_request_initialize() {
-        let (config, _td) = setup_test();
-        let server = Arc::new(McpServer::new_test(config));
-        let req = make_request("initialize", None, Some(json!(1)));
-        let resp = server.handle_request(req).await;
+    /// Per-request lifecycle metadata a 2026-07-28 client sends instead of `initialize`.
+    fn inline_meta() -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "inline-client", "version": "0.0.1" },
+            "io.modelcontextprotocol/clientCapabilities": {}
+        })
+    }
 
-        assert!(resp.error.is_none());
-        let res = resp.result.unwrap();
+    #[tokio::test]
+    async fn legacy_client_handshake_echoes_its_version() {
+        let mut client = WireClient::start();
+        let res = client.initialize("2024-11-05").await;
+
         assert_eq!(res["protocolVersion"], "2024-11-05");
         assert_eq!(res["serverInfo"]["name"], "mempalace-rs");
-    }
+        assert!(res["capabilities"]["tools"].is_object());
 
-    #[tokio::test]
-    async fn test_handle_request_tools_list() {
-        let (config, _td) = setup_test();
-        let server = Arc::new(McpServer::new_test(config));
-        let req = make_request("tools/list", None, Some(json!(2)));
-        let resp = server.handle_request(req).await;
-
-        assert!(resp.error.is_none());
-        let res = resp.result.unwrap();
-        let tools = res["tools"].as_array().unwrap();
+        let resp = client
+            .request(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .await;
+        let tools = resp["result"]["tools"].as_array().unwrap();
         assert!(tools.len() >= 30);
+        // `resultType` belongs to 2026-07-28 and must not leak to legacy peers.
+        assert!(resp["result"].get("resultType").is_none());
     }
 
     #[tokio::test]
-    async fn test_handle_request_tools_call_content_wrapper() {
-        let (config, _td) = setup_test();
-        let server = Arc::new(McpServer::new_test(config));
-        let req = make_request(
-            "tools/call",
-            Some(json!({ "name": "mempalace_status", "arguments": {} })),
-            Some(json!(3)),
-        );
-        let resp = server.handle_request(req).await;
+    async fn handshake_naming_2026_07_28_falls_back_to_newest_handshake_version() {
+        let mut client = WireClient::start();
+        let res = client.initialize("2026-07-28").await;
+        assert_eq!(res["protocolVersion"], "2025-11-25");
+    }
 
-        assert!(resp.error.is_none());
-        let res = resp.result.unwrap();
-        let content = res["content"].as_array().expect("missing content array");
-        assert!(!content.is_empty());
+    #[tokio::test]
+    async fn legacy_tools_call_wraps_result_in_text_content() {
+        let mut client = WireClient::start();
+        client.initialize("2025-06-18").await;
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "mempalace_status", "arguments": {} }
+            }))
+            .await;
+        let content = resp["result"]["content"]
+            .as_array()
+            .expect("missing content array");
         assert_eq!(content[0]["type"], "text");
+        assert_ne!(resp["result"]["isError"], true);
+        let status: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(status["total_memories"].is_number());
+        assert_eq!(status["aaak_spec"], crate::dialect::AAAK_VERSION);
+    }
+
+    #[tokio::test]
+    async fn inline_client_needs_no_handshake() {
+        let mut client = WireClient::start();
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                "params": { "_meta": inline_meta() }
+            }))
+            .await;
+        assert_eq!(resp["result"]["resultType"], "complete");
+        assert!(resp["result"]["tools"].as_array().unwrap().len() >= 30);
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "_meta": inline_meta(), "name": "mempalace_status", "arguments": {} }
+            }))
+            .await;
+        assert_eq!(resp["result"]["content"][0]["type"], "text");
+    }
+
+    #[tokio::test]
+    async fn discover_advertises_legacy_and_current_versions() {
+        let mut client = WireClient::start();
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+                "params": { "_meta": inline_meta() }
+            }))
+            .await;
+        let versions = resp["result"]["supportedVersions"].to_string();
+        assert!(versions.contains("2024-11-05"), "{resp}");
+        assert!(versions.contains("2026-07-28"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_a_protocol_error_and_failing_tool_is_an_error_result() {
+        let mut client = WireClient::start();
+        client.initialize("2025-11-25").await;
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "unknown_tool", "arguments": {} }
+            }))
+            .await;
+        assert_eq!(resp["error"]["code"], -32602);
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "mempalace_list_rooms" }
+            }))
+            .await;
+        assert_eq!(resp["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn unknown_method_returns_method_not_found_over_rmcp() {
+        let mut client = WireClient::start();
+        client.initialize("2025-11-25").await;
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "does/not/exist"
+            }))
+            .await;
+        assert_eq!(resp["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn oversized_request_gets_matching_error_and_session_survives() {
+        let mut client = WireClient::start_with_line_limit(4096);
+        client.initialize("2025-11-25").await;
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": { "content": "x".repeat(10_000) }
+                }
+            }))
+            .await;
+        assert_eq!(resp["id"], 7, "{resp}");
+        assert_eq!(resp["error"]["code"], -32600);
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("too large"));
+
+        let resp = client
+            .request(json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "mempalace_status", "arguments": {} }
+            }))
+            .await;
+        assert_eq!(resp["id"], 8);
+        assert_eq!(resp["result"]["content"][0]["type"], "text");
+    }
+
+    #[tokio::test]
+    async fn line_limited_reader_drops_only_overlong_lines() {
+        use tokio::io::AsyncReadExt;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let input = &b"abc\n{\"id\":5,\"x\":\"long\"}\ndef\n"[..];
+        let mut reader = LineLimitedReader::new(input, 8, tx);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+
+        // The long line is cut at the limit and poisoned with a NUL.
+        assert_eq!(out, b"abc\n{\"id\":5,\0\ndef\n");
+        assert_eq!(rx.try_recv().unwrap(), Some(RequestId::Number(5)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn salvage_request_id_reads_the_top_level_id_from_a_truncated_message() {
+        let salvage = |s: &str| salvage_request_id(s.as_bytes());
+
+        assert_eq!(
+            salvage(r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"argu"#),
+            Some(RequestId::Number(42))
+        );
+        assert_eq!(
+            salvage(r#" { "id" : "req-1" , "method""#),
+            Some(RequestId::String("req-1".into()))
+        );
+        // A nested "id" is not the request's.
+        assert_eq!(
+            salvage(r#"{"params":{"id":1,"s":"}\"id\":9"},"id":2,"#),
+            Some(RequestId::Number(2))
+        );
+        // Cut off before the id, or not JSON at all.
+        assert_eq!(
+            salvage(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"#),
+            None
+        );
+        assert_eq!(salvage("garbage"), None);
     }
 
     #[tokio::test]
@@ -2811,24 +3281,80 @@ mod tests {
     #[tokio::test]
     async fn test_diary_write_and_read_round_trip_with_untagged_agent_name() {
         let (config, _td) = setup_test();
+        let diary_path = config.diary_db_path();
         let server = McpServer::new_test(config);
-
-        // diary::{write,read}_diary resolve $HOME independently of
-        // MempalaceConfig's own config_dir, so isolate them here the same
-        // way diary.rs's own test does.
-        let diary_home = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", diary_home.path());
 
         let write_args = json!({ "agent": "round-trip-agent", "content": "hello" });
         server.mempalace_diary_write(&write_args).await.unwrap();
+        assert!(
+            diary_path.exists(),
+            "diary must be written under unified palace diary path {diary_path:?}"
+        );
 
-        // A caller reading back with the same, untagged agent name it wrote
-        // with must find the entry -- this is the read/write symmetry bug
-        // being fixed here.
         let read_args = json!({ "agent": "round-trip-agent", "last_n": 5 });
         let result = server.mempalace_diary_read(&read_args).await.unwrap();
         let entries = result["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["content"], "hello");
+    }
+
+    /// Runs [`serve_until_closed`] over an in-memory pipe whose client side
+    /// writes `input`, closes, and reads every reply until the server exits.
+    async fn serve_input(input: &str) -> (Result<()>, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (config, _palace) = setup_test();
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        client_write.write_all(input.as_bytes()).await.unwrap();
+        client_write.shutdown().await.unwrap();
+        drop(client_write);
+        let server = McpServer::new_test(config);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_until_closed(server, server_read, server_write, MAX_LINE_LENGTH),
+        )
+        .await
+        .expect("server did not exit after its input ended");
+        let mut output = String::new();
+        client_read.read_to_string(&mut output).await.unwrap();
+        (result, output)
+    }
+
+    #[tokio::test]
+    async fn input_ending_before_any_message_is_a_clean_exit() {
+        let (result, output) = serve_input("").await;
+        assert!(
+            result.is_ok(),
+            "unused shutdown reported as failure: {result:?}"
+        );
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn input_ending_after_a_pre_lifecycle_ping_is_a_clean_exit() {
+        let (result, output) =
+            serve_input("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n").await;
+        assert!(
+            result.is_ok(),
+            "unused shutdown reported as failure: {result:?}"
+        );
+        let reply: Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert!(reply["result"].is_object());
+    }
+
+    #[tokio::test]
+    async fn other_initialisation_errors_still_fail() {
+        let (result, _) =
+            serve_input("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await;
+        let err = result.expect_err("a notification before any request must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<rmcp::service::ServerInitializeError>(),
+                Some(rmcp::service::ServerInitializeError::ExpectedInitializeRequest(_))
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

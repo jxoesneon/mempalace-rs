@@ -396,7 +396,10 @@ async fn test_checkpoint_non_empty_dedup_and_diary_aliases() -> Result<()> {
     let diary_home = tempfile::tempdir().unwrap();
     let _home = HomeGuard::set(diary_home.path());
 
-    let (server, _td) = setup_server().await?;
+    let (config, _td) = setup_server_dir();
+    let unified_diary_db = config.diary_db_path();
+    let diary_db = diary_home.path().join(".mempalace").join("diary.db");
+    let server = Arc::new(McpServer::new(config).await?);
 
     // First checkpoint: non-empty items (regression for content/text mismatch crash)
     // plus upstream-style diary payload (agent_name + entry).
@@ -482,6 +485,14 @@ async fn test_checkpoint_non_empty_dedup_and_diary_aliases() -> Result<()> {
     let entries2 = diary_legacy["entries"].as_array().unwrap();
     assert_eq!(entries2.len(), 2);
     assert_eq!(entries2[1]["content"], "second entry via entry key");
+    assert!(
+        unified_diary_db.exists(),
+        "MCP diary must be written to unified config diary_db_path"
+    );
+    assert!(
+        !diary_db.exists(),
+        "MCP diary must use unified config path, not $HOME/.mempalace/diary.db"
+    );
 
     Ok(())
 }
@@ -942,7 +953,7 @@ async fn test_kg_supersede_as_of_provenance_and_timeline_pagination() -> Result<
 #[tokio::test]
 async fn test_reconnect_reloads_external_sqlite_writes() -> Result<()> {
     let (config, _td) = setup_server_dir();
-    let db_path = config.config_dir.join("vectors.db");
+    let db_path = config.vectors_db_path();
     let server = Arc::new(McpServer::new(config).await?);
 
     // Ensure DB initialized via a normal drawer add.
