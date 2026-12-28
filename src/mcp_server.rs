@@ -30,6 +30,7 @@ use crate::dialect::Dialect;
 use crate::diary;
 use crate::knowledge_graph::KnowledgeGraph;
 use crate::palace_graph::PalaceGraph;
+use crate::searcher::lexical_search::{SearchOptions, SearchStrategy};
 use crate::searcher::Searcher;
 use crate::vector_storage::VectorStorage;
 
@@ -726,7 +727,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         },
         {
             "name": "mempalace_search",
-            "description": "Search memories using semantic/vector similarity. Accepts 'limit' (upstream) or 'n_results' (legacy) and optional 'max_distance' cutoff.",
+            "description": "Search memories using vector, FTS5/BM25 lexical, or hybrid union retrieval with deterministic metadata filters. Accepts 'limit' (upstream) or 'n_results' (legacy).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -735,7 +736,11 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                     "room": { "type": "string" },
                     "limit": { "type": "integer", "default": 5, "minimum": 1, "maximum": 100 },
                     "n_results": { "type": "integer", "default": 5, "description": "Legacy alias for 'limit'" },
-                    "max_distance": { "type": "number", "description": "Optional cosine distance cutoff (0=identical, 2=opposite)" }
+                    "source_file": { "type": "string", "description": "Exact stored source-file path" },
+                    "since": { "type": "string", "description": "Inclusive ISO date/datetime lower bound" },
+                    "before": { "type": "string", "description": "Exclusive ISO date/datetime upper bound" },
+                    "max_distance": { "type": "number", "description": "Optional cosine distance cutoff (0=identical, 2=opposite)" },
+                    "candidate_strategy": { "type": "string", "enum": ["vector", "union", "lexical"], "default": "vector" }
                 },
                 "required": ["query"]
             }
@@ -1254,40 +1259,47 @@ impl McpServer {
             .unwrap_or(5)
             .clamp(1, 100) as usize;
 
-        if let Some(strategy) = args.get("candidate_strategy").and_then(|v| v.as_str()) {
-            if strategy != "vector" {
-                return Err(anyhow!(
-                    "candidate_strategy '{strategy}' is not yet supported by Searcher backend (only 'vector' is currently available)"
-                ));
-            }
-        }
-        for unsupported in ["source_file", "since", "before"] {
-            if args.get(unsupported).is_some_and(|v| !v.is_null()) {
-                return Err(anyhow!(
-                    "search filter '{unsupported}' is not yet supported by Searcher backend"
-                ));
-            }
-        }
+        let strategy_raw = args
+            .get("candidate_strategy")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("strategy").and_then(|v| v.as_str()))
+            .unwrap_or("vector");
+        let strategy = strategy_raw
+            .parse::<SearchStrategy>()
+            .map_err(anyhow::Error::msg)?;
+        let options = SearchOptions {
+            strategy,
+            since: args["since"].as_str().map(str::to_string),
+            before: args["before"].as_str().map(str::to_string),
+            source_file: args["source_file"].as_str().map(str::to_string),
+            max_distance: args
+                .get("max_distance")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            ..SearchOptions::default()
+        };
 
-        let max_distance = args.get("max_distance").and_then(|v| v.as_f64());
-
+        let max_distance = options.max_distance;
+        let comparison_options = options.clone();
         let mut results = self
             .searcher
-            .search_memories(query, wing, room, limit)
+            .search_memories_with_options(query, wing.clone(), room.clone(), limit, options)
             .await?;
 
         if let Some(cutoff) = max_distance {
-            let mut filtered = 0usize;
-            if let Some(arr) = results.get_mut("results").and_then(|v| v.as_array_mut()) {
-                let before_len = arr.len();
-                arr.retain(|hit| {
-                    let sim = hit["similarity"].as_f64().unwrap_or(0.0);
-                    let dist = 1.0 - sim;
-                    dist <= cutoff
-                });
-                filtered = before_len - arr.len();
+            let mut filtered_count = 0usize;
+            if cutoff > 0.0 && strategy == SearchStrategy::Vector {
+                let mut unfiltered_options = comparison_options;
+                unfiltered_options.max_distance = None;
+                let unfiltered = self
+                    .searcher
+                    .search_memories_with_options(query, wing, room, limit, unfiltered_options)
+                    .await?;
+                let before_len = unfiltered["results"].as_array().map_or(0, Vec::len);
+                let after_len = results["results"].as_array().map_or(0, Vec::len);
+                filtered_count = before_len.saturating_sub(after_len);
             }
-            results["filtered_by_max_distance"] = json!(filtered);
+            results["filtered_by_max_distance"] = json!(filtered_count);
             results["max_distance"] = json!(cutoff);
         }
 

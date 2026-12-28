@@ -16,6 +16,7 @@ use mempalace_rs::instructions_cli::{self, Instruction, InstructionsCli};
 use mempalace_rs::models::{DetectedEntity, EntityType, Wing};
 use mempalace_rs::project_scanner;
 use mempalace_rs::room_detector_local;
+use mempalace_rs::searcher::lexical_search::{SearchOptions, SearchStrategy};
 use mempalace_rs::searcher::Searcher;
 use mempalace_rs::storage::Storage;
 use mempalace_rs::sync::{self, OrphanSyncOptions, SyncMode, SyncOptions};
@@ -103,6 +104,29 @@ enum Commands {
         room: Option<String>,
         #[arg(short = 'n', long, help = "Number of results", default_value_t = 5)]
         results: usize,
+        #[arg(
+            long,
+            help = "Candidate strategy: vector, lexical, or union",
+            default_value = "vector"
+        )]
+        strategy: String,
+        #[arg(
+            long,
+            help = "Only include memories filed on or after this ISO date/datetime"
+        )]
+        since: Option<String>,
+        #[arg(
+            long,
+            help = "Only include memories filed before this ISO date/datetime"
+        )]
+        before: Option<String>,
+        #[arg(long, help = "Filter by exact stored source-file path")]
+        source_file: Option<String>,
+        #[arg(
+            long,
+            help = "Maximum cosine distance (lower is stricter; <= 0 disables)"
+        )]
+        max_distance: Option<f32>,
     },
     #[command(about = "Rebuild the vector index from SQLite metadata")]
     Repair {
@@ -1011,9 +1035,25 @@ async fn run_app(cli: Cli) -> Result<()> {
             wing,
             room,
             results,
+            strategy,
+            since,
+            before,
+            source_file,
+            max_distance,
         } => {
             let searcher = Searcher::new(config.clone());
-            let result = searcher.search(&query, wing, room, results).await?;
+            let strategy = SearchStrategy::from_str(&strategy).map_err(anyhow::Error::msg)?;
+            let options = SearchOptions {
+                strategy,
+                since,
+                before,
+                source_file,
+                max_distance,
+                ..SearchOptions::default()
+            };
+            let result = searcher
+                .search_with_options(&query, wing, room, results, options)
+                .await?;
             println!("{}", result);
         }
         Commands::Repair {

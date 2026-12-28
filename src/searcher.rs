@@ -1,11 +1,24 @@
+#[path = "lexical_search.rs"]
+pub mod lexical_search;
+
+use self::lexical_search::{
+    lexical_search, merge_union_hits, HybridHit, LexicalHit, SearchOptions, SearchStrategy,
+};
 use crate::config::MempalaceConfig;
 use crate::storage::MemoryStack;
-use crate::vector_storage::{MemoryRecord, VectorStorage};
+use crate::vector_storage::{MemoryRecord, SearchFilters, VectorStorage};
 use anyhow::Result;
+use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 // Note: Custom VectorStorage (fastembed + usearch + rusqlite) is used.
+
+type HybridDisplayParts = (
+    Vec<String>,
+    Vec<Option<serde_json::Map<String, serde_json::Value>>>,
+    Vec<f32>,
+);
 
 /// High-level search interface for retrieving context from the Palace.
 pub struct Searcher {
@@ -169,6 +182,170 @@ impl Searcher {
         output
     }
 
+    fn open_lexical_connection(&self) -> Result<Option<Connection>> {
+        let db_path = self.config.vectors_db_path();
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open(&db_path)?;
+        VectorStorage::ensure_schema(&conn)?;
+        Ok(Some(conn))
+    }
+
+    fn run_lexical_search(
+        &self,
+        query: &str,
+        wing: Option<&str>,
+        room: Option<&str>,
+        filters: &SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<LexicalHit>> {
+        let Some(conn) = self.open_lexical_connection()? else {
+            return Ok(vec![]);
+        };
+        lexical_search(&conn, query, wing, room, filters, limit)
+    }
+
+    fn search_hits(
+        &self,
+        query: &str,
+        wing: Option<String>,
+        room: Option<String>,
+        n_results: usize,
+        options: &SearchOptions,
+    ) -> Result<Vec<HybridHit>> {
+        let filters = options.parsed_filters()?;
+        match options.strategy {
+            SearchStrategy::Lexical => Ok(self
+                .run_lexical_search(query, wing.as_deref(), room.as_deref(), &filters, n_results)?
+                .into_iter()
+                .map(HybridHit::from_lexical)
+                .collect()),
+            SearchStrategy::Vector => {
+                let store_guard = self.open_vector_storage()?;
+                let Some(store) = store_guard.as_ref() else {
+                    return Ok(vec![]);
+                };
+                let records = store.search_filtered_with_filters(
+                    query,
+                    wing.as_deref(),
+                    room.as_deref(),
+                    n_results,
+                    None,
+                    Some(&filters),
+                )?;
+                Ok(records.into_iter().map(HybridHit::from_vector).collect())
+            }
+            SearchStrategy::Union => {
+                let store_guard = self.open_vector_storage()?;
+                let store = store_guard.as_ref();
+                let mut vector_records = Vec::new();
+                let mut query_vector = None;
+                if let Some(store) = store {
+                    vector_records = store.search_filtered_with_filters(
+                        query,
+                        wing.as_deref(),
+                        room.as_deref(),
+                        n_results,
+                        None,
+                        Some(&filters),
+                    )?;
+                    query_vector = store.embed_single(query).ok();
+                }
+
+                let vector_ids: std::collections::HashSet<i64> =
+                    vector_records.iter().map(|record| record.id).collect();
+                let lexical_hits = self.run_lexical_search(
+                    query,
+                    wing.as_deref(),
+                    room.as_deref(),
+                    &filters,
+                    n_results.saturating_mul(3).max(n_results),
+                )?;
+
+                let cutoff = filters.max_distance.filter(|distance| *distance > 0.0);
+                let mut lexical_distances = HashMap::new();
+                let mut admitted_lexical = Vec::new();
+                for hit in lexical_hits {
+                    let id = hit.memory.id;
+                    let distance = if vector_ids.contains(&id) {
+                        vector_records
+                            .iter()
+                            .find(|record| record.id == id)
+                            .map(|record| 1.0 - record.score)
+                    } else {
+                        match (store, query_vector.as_ref()) {
+                            (Some(store), Some(vector)) => {
+                                store.vector_distance_for_memory(vector, id)
+                            }
+                            _ => None,
+                        }
+                    };
+                    lexical_distances.insert(id, distance);
+                    if !vector_ids.contains(&id) {
+                        if cutoff.is_some_and(|cutoff| distance.is_some_and(|d| d > cutoff)) {
+                            continue;
+                        }
+                        // Upstream keeps a lexical candidate whose distance is
+                        // unavailable and marks it as a fallback; the vector cutoff
+                        // is deterministic for every candidate that has a distance.
+                        admitted_lexical.push(hit);
+                    } else {
+                        admitted_lexical.push(hit);
+                    }
+                }
+
+                Ok(merge_union_hits(
+                    vector_records,
+                    admitted_lexical,
+                    &lexical_distances,
+                    options.fusion,
+                    n_results,
+                ))
+            }
+        }
+    }
+
+    fn hybrid_display_parts(hits: &[HybridHit]) -> HybridDisplayParts {
+        let docs: Vec<String> = hits
+            .iter()
+            .map(|hit| hit.memory.text_content.clone())
+            .collect();
+        let metas: Vec<Option<serde_json::Map<String, serde_json::Value>>> = hits
+            .iter()
+            .map(|hit| {
+                let mut meta = serde_json::Map::new();
+                meta.insert(
+                    "wing".to_string(),
+                    serde_json::Value::String(hit.memory.wing.clone()),
+                );
+                meta.insert(
+                    "room".to_string(),
+                    serde_json::Value::String(hit.memory.room.clone()),
+                );
+                meta.insert(
+                    "valid_from".to_string(),
+                    serde_json::Value::Number(hit.memory.valid_from.into()),
+                );
+                if let Some(source) = hit.memory.source_file.as_ref() {
+                    meta.insert(
+                        "source_file".to_string(),
+                        serde_json::Value::String(source.clone()),
+                    );
+                }
+                Some(meta)
+            })
+            .collect();
+        let dists: Vec<f32> = hits
+            .iter()
+            .map(|hit| {
+                hit.vector_distance
+                    .unwrap_or_else(|| (1.0 - hit.fused_score).clamp(0.0, 2.0))
+            })
+            .collect();
+        (docs, metas, dists)
+    }
+
     pub async fn search(
         &self,
         query: &str,
@@ -176,51 +353,31 @@ impl Searcher {
         room: Option<String>,
         n_results: usize,
     ) -> Result<String> {
-        // Use pure-Rust VectorStorage (lazy initialization)
-        let store_guard = self.open_vector_storage()?;
-        let Some(store) = store_guard.as_ref() else {
-            return Ok(format!(
-                "\n  No results found for: \"{}\" (vector storage unavailable)",
-                query
-            ));
-        };
+        self.search_with_options(query, wing, room, n_results, SearchOptions::default())
+            .await
+    }
 
-        // Route through search_filtered so wing-only and room-only filters
-        // are actually enforced. Previously the `_` arm fell through to the
-        // unfiltered global search, silently dropping the wing/room filter.
-        let records =
-            store.search_filtered(query, wing.as_deref(), room.as_deref(), n_results, None)?;
-
-        if records.is_empty() {
+    pub async fn search_with_options(
+        &self,
+        query: &str,
+        wing: Option<String>,
+        room: Option<String>,
+        n_results: usize,
+        options: SearchOptions,
+    ) -> Result<String> {
+        let hits = self.search_hits(query, wing.clone(), room.clone(), n_results, &options)?;
+        if hits.is_empty() {
             return Ok(format!("\n  No results found for: \"{}\"", query));
         }
-
-        // Convert records to legacy format for display
-        let docs: Vec<String> = records.iter().map(|r| r.text_content.clone()).collect();
-        let metas: Vec<Option<serde_json::Map<String, serde_json::Value>>> = records
-            .iter()
-            .map(|r| {
-                let mut m = serde_json::Map::new();
-                m.insert(
-                    "wing".to_string(),
-                    serde_json::Value::String(r.wing.clone()),
-                );
-                m.insert(
-                    "room".to_string(),
-                    serde_json::Value::String(r.room.clone()),
-                );
-                m.insert(
-                    "valid_from".to_string(),
-                    serde_json::Value::Number(r.valid_from.into()),
-                );
-                Some(m)
-            })
-            .collect();
-        let dists: Vec<f32> = records.iter().map(|r| 1.0 - r.score).collect();
-
-        let output =
-            Self::format_search_results(query, wing.as_ref(), room.as_ref(), &docs, &metas, &dists);
-        Ok(output)
+        let (docs, metas, dists) = Self::hybrid_display_parts(&hits);
+        Ok(Self::format_search_results(
+            query,
+            wing.as_ref(),
+            room.as_ref(),
+            &docs,
+            &metas,
+            &dists,
+        ))
     }
 
     pub fn format_json_results(
@@ -254,6 +411,67 @@ impl Searcher {
         })
     }
 
+    pub fn format_hybrid_json_results(
+        query: &str,
+        wing: Option<&String>,
+        room: Option<&String>,
+        hits: &[HybridHit],
+        options: &SearchOptions,
+    ) -> serde_json::Value {
+        let results: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|hit| {
+                let full_source = hit.memory.source_file.clone().unwrap_or_default();
+                let source_name = PathBuf::from(&full_source)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let similarity = hit.vector_distance.map(|distance| 1.0 - distance);
+                serde_json::json!({
+                    "id": hit.memory.id,
+                    "memory_id": hit.memory.id,
+                    "drawer_id": hit.drawer_id,
+                    "text": hit.memory.text_content.clone(),
+                    "wing": hit.memory.wing.clone(),
+                    "room": hit.memory.room.clone(),
+                    "source_file": source_name,
+                    "source_path": full_source,
+                    "valid_from": hit.memory.valid_from,
+                    "similarity": similarity,
+                    "distance": hit.vector_distance,
+                    "bm25_score": hit.bm25_score,
+                    "fused_score": hit.fused_score,
+                    "matched_via": hit.matched_via.clone(),
+                    "match_type": hit.matched_via.clone(),
+                })
+            })
+            .collect();
+
+        let strategy = match options.strategy {
+            SearchStrategy::Vector => "vector",
+            SearchStrategy::Lexical => "lexical",
+            SearchStrategy::Union => "union",
+        };
+        let fusion = match options.fusion {
+            self::lexical_search::HybridFusion::WeightedLinear => "weighted_linear",
+            self::lexical_search::HybridFusion::Rrf => "rrf",
+        };
+        serde_json::json!({
+            "query": query,
+            "filters": {
+                "wing": wing,
+                "room": room,
+                "source_file": options.source_file.as_deref(),
+                "since": options.since.as_deref(),
+                "before": options.before.as_deref(),
+            },
+            "strategy": strategy,
+            "fusion": fusion,
+            "results": results
+        })
+    }
+
     pub async fn search_memories(
         &self,
         query: &str,
@@ -261,48 +479,25 @@ impl Searcher {
         room: Option<String>,
         n_results: usize,
     ) -> Result<serde_json::Value> {
-        // Use pure-Rust VectorStorage (lazy initialization)
-        let store_guard = self.open_vector_storage()?;
-        let Some(store) = store_guard.as_ref() else {
-            return Ok(Self::format_json_results(
-                query,
-                wing.as_ref(),
-                room.as_ref(),
-                &[],
-                &[],
-                &[],
-            ));
-        };
+        self.search_memories_with_options(query, wing, room, n_results, SearchOptions::default())
+            .await
+    }
 
-        let records =
-            store.search_filtered(query, wing.as_deref(), room.as_deref(), n_results, None)?;
-
-        let docs: Vec<String> = records.iter().map(|r| r.text_content.clone()).collect();
-        let metas: Vec<Option<serde_json::Map<String, serde_json::Value>>> = records
-            .iter()
-            .map(|r| {
-                let mut m = serde_json::Map::new();
-                m.insert(
-                    "wing".to_string(),
-                    serde_json::Value::String(r.wing.clone()),
-                );
-                m.insert(
-                    "room".to_string(),
-                    serde_json::Value::String(r.room.clone()),
-                );
-                m.insert("id".to_string(), serde_json::Value::Number(r.id.into()));
-                Some(m)
-            })
-            .collect();
-        let dists: Vec<f32> = records.iter().map(|r| 1.0 - r.score).collect();
-
-        Ok(Self::format_json_results(
+    pub async fn search_memories_with_options(
+        &self,
+        query: &str,
+        wing: Option<String>,
+        room: Option<String>,
+        n_results: usize,
+        options: SearchOptions,
+    ) -> Result<serde_json::Value> {
+        let hits = self.search_hits(query, wing.clone(), room.clone(), n_results, &options)?;
+        Ok(Self::format_hybrid_json_results(
             query,
             wing.as_ref(),
             room.as_ref(),
-            &docs,
-            &metas,
-            &dists,
+            &hits,
+            &options,
         ))
     }
 }
