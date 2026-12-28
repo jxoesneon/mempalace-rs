@@ -34,7 +34,7 @@ fn encode_vector(vector: &[f32]) -> Vec<u8> {
 }
 
 fn decode_vector(blob: &[u8]) -> Result<Vec<f32>> {
-    if blob.is_empty() || blob.len() % 4 != 0 {
+    if blob.is_empty() || !blob.len().is_multiple_of(4) {
         return Err(anyhow!(
             "sqlite_exact vector blob has invalid byte length {}",
             blob.len()
