@@ -31,6 +31,39 @@ fn default_backup_dir(config: &MempalaceConfig) -> PathBuf {
     config.config_dir.join("backups")
 }
 
+fn normalize_wing_name(name: &str) -> String {
+    let mut slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '_' | '.' | '\'') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
+    }
+    slug.chars()
+        .take(120)
+        .collect::<String>()
+        .trim_matches(|c| c == '_' || c == '.' || c == '\'')
+        .to_string()
+}
+
+fn fallback_project_wing(dir: &str) -> String {
+    let path = Path::new(dir);
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(normalize_wing_name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "general".to_string())
+}
+
 #[derive(Parser)]
 #[command(
     name = "mempalace",
@@ -435,9 +468,9 @@ async fn handle_init(
     let fallback_wing = canonical_dir
         .file_name()
         .and_then(|n| n.to_str())
+        .map(normalize_wing_name)
         .filter(|s| !s.is_empty())
-        .unwrap_or("general")
-        .to_string();
+        .unwrap_or_else(|| "general".to_string());
     let existing_room_cfg = room_detector_local::load_room_config(&canonical_dir)?;
     let wing_name = existing_room_cfg
         .as_ref()
@@ -983,12 +1016,14 @@ async fn run_app(cli: Cli) -> Result<()> {
                     .await?;
                 }
                 "project" | "projects" => {
-                    let configured_wing = wing.or_else(|| {
-                        room_detector_local::load_room_config(Path::new(&dir))
-                            .ok()
-                            .flatten()
-                            .and_then(|room_config| room_config.wing)
-                    });
+                    let configured_wing = wing
+                        .or_else(|| {
+                            room_detector_local::load_room_config(Path::new(&dir))
+                                .ok()
+                                .flatten()
+                                .and_then(|room_config| room_config.wing)
+                        })
+                        .or_else(|| Some(fallback_project_wing(&dir)));
                     let options = mempalace_rs::miner::ProjectMineOptions {
                         wing_override: configured_wing,
                         no_gitignore,
@@ -1425,5 +1460,11 @@ mod tests {
         assert!(Cli::try_parse_from(["mempalace", "hallways", "build", "--wing", "w"]).is_ok());
         assert!(Cli::try_parse_from(["mempalace", "instructions", "search", "foo"]).is_ok());
         assert!(Cli::try_parse_from(["mempalace", "instructions", "use", "foo"]).is_ok());
+    }
+
+    #[test]
+    fn test_project_wing_fallback_normalizes_directory_name() {
+        assert_eq!(normalize_wing_name("My-Project Name"), "my_project_name");
+        assert_eq!(fallback_project_wing("/"), "general");
     }
 }
