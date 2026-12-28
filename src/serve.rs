@@ -558,11 +558,16 @@ async fn sync_version_vector(State(state): State<Arc<ServeState>>, headers: Head
                 .into_response()
         }
     };
+    let profile = node_profile();
+    let profiles = state
+        .full_mcp
+        .mesh_estate()
+        .profiles_snapshot(ls.replica_id(), &profile);
     axum::Json(json!({
         "replica_id": ls.replica_id(),
         "version_vector": version_vector,
-        "profile": node_profile(),
-        "profiles": {},
+        "profile": profile,
+        "profiles": profiles,
     }))
     .into_response()
 }

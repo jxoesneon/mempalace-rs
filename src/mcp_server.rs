@@ -1740,13 +1740,13 @@ impl McpServer {
 
     pub async fn mempalace_task_create(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
-            let project = Self::coord_required(&args, "project")?;
-            let from_agent = Self::coord_required(&args, "from_agent")?;
-            let to_agent = Self::coord_required(&args, "to_agent")?;
-            let goal = Self::coord_required(&args, "goal")?;
-            let branch = Self::coord_required(&args, "branch")?;
-            let base_commit = Self::coord_required(&args, "base_commit")?;
-            let done = Self::coord_required(&args, "done")?;
+            let project = Self::coord_required(args, "project")?;
+            let from_agent = Self::coord_required(args, "from_agent")?;
+            let to_agent = Self::coord_required(args, "to_agent")?;
+            let goal = Self::coord_required(args, "goal")?;
+            let branch = Self::coord_required(args, "branch")?;
+            let base_commit = Self::coord_required(args, "base_commit")?;
+            let done = Self::coord_required(args, "done")?;
             let mut result = self.logstream.create_task(
                 &project,
                 &from_agent,
@@ -1790,16 +1790,16 @@ impl McpServer {
                 event_type: Self::coord_string(args, "type")
                     .or_else(|| Self::coord_string(args, "event_type"))
                     .ok_or_else(|| anyhow!("Missing required argument: type"))?,
-                stream: Self::coord_required(&args, "stream")?,
-                room: Self::coord_required(&args, "room")?,
-                topic: Self::coord_string(&args, "topic"),
-                from_agent: Self::coord_required(&args, "from_agent")?,
-                to_agent: Self::coord_string(&args, "to_agent"),
-                correlation_id: Self::coord_string(&args, "correlation_id"),
-                branch: Self::coord_string(&args, "branch"),
-                base_commit: Self::coord_string(&args, "base_commit"),
-                status: Self::coord_string(&args, "status"),
-                body: Self::coord_string(&args, "body").unwrap_or_default(),
+                stream: Self::coord_required(args, "stream")?,
+                room: Self::coord_required(args, "room")?,
+                topic: Self::coord_string(args, "topic"),
+                from_agent: Self::coord_required(args, "from_agent")?,
+                to_agent: Self::coord_string(args, "to_agent"),
+                correlation_id: Self::coord_string(args, "correlation_id"),
+                branch: Self::coord_string(args, "branch"),
+                base_commit: Self::coord_string(args, "base_commit"),
+                status: Self::coord_string(args, "status"),
+                body: Self::coord_string(args, "body").unwrap_or_default(),
                 metadata: args.get("metadata").cloned(),
                 artifact_ids,
             })
@@ -1812,13 +1812,13 @@ impl McpServer {
 
     pub async fn mempalace_event_list(&self, args: &Value) -> Result<Value> {
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let default_order = if Self::coord_string(&args, "since_event_id").is_some() {
+        let default_order = if Self::coord_string(args, "since_event_id").is_some() {
             "asc"
         } else {
             "desc"
         };
-        let mut filter = Self::event_filter_from_args(&args, Some(default_order));
-        filter.order = Self::coord_string(&args, "order").or(filter.order);
+        let mut filter = Self::event_filter_from_args(args, Some(default_order));
+        filter.order = Self::coord_string(args, "order").or(filter.order);
         match self.logstream.list_events(&filter, limit) {
             Ok(mut events) => {
                 let count = events.len();
@@ -1841,8 +1841,8 @@ impl McpServer {
                     }
                 }
                 let mut result = json!({"events": events, "count": count});
-                if Self::coord_string(&args, "from_agent").is_some()
-                    && Self::coord_string(&args, "writer").is_none()
+                if Self::coord_string(args, "from_agent").is_some()
+                    && Self::coord_string(args, "writer").is_none()
                 {
                     result["note"] = json!("from_agent is your identity and does not filter event_list/event_wait. Filter by who wrote an event with writer=<agent>; for your inbox use to_agent=<you>.");
                 }
@@ -1858,7 +1858,7 @@ impl McpServer {
             .and_then(Value::as_u64)
             .unwrap_or(60_000);
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let filter = Self::event_filter_from_args(&args, None);
+        let filter = Self::event_filter_from_args(args, None);
         match self.logstream.wait_events(timeout_ms, &filter, limit).await {
             Ok(mut result) => {
                 let count = result
@@ -1867,8 +1867,8 @@ impl McpServer {
                     .map(Vec::len)
                     .unwrap_or(0);
                 result["count"] = json!(count);
-                if Self::coord_string(&args, "from_agent").is_some()
-                    && Self::coord_string(&args, "writer").is_none()
+                if Self::coord_string(args, "from_agent").is_some()
+                    && Self::coord_string(args, "writer").is_none()
                 {
                     result["note"] = json!("from_agent is your identity and does not filter event_list/event_wait. Filter by who wrote an event with writer=<agent>; for your inbox use to_agent=<you>.");
                 }
@@ -1880,16 +1880,16 @@ impl McpServer {
 
     pub async fn mempalace_event_ack(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
-            let event_id = Self::coord_required(&args, "event_id")?;
-            let from_agent = Self::coord_required(&args, "from_agent")?;
+            let event_id = Self::coord_required(args, "event_id")?;
+            let from_agent = Self::coord_required(args, "from_agent")?;
             self.logstream.ack_event(
                 &event_id,
                 &from_agent,
-                Self::coord_string(&args, "status")
+                Self::coord_string(args, "status")
                     .as_deref()
                     .or(Some("applied")),
-                &Self::coord_string(&args, "body").unwrap_or_default(),
-                Self::coord_string(&args, "topic").as_deref(),
+                &Self::coord_string(args, "body").unwrap_or_default(),
+                Self::coord_string(args, "topic").as_deref(),
             )
         })();
         match result {
@@ -1900,9 +1900,9 @@ impl McpServer {
 
     pub async fn mempalace_artifact_put(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
-            let kind = Self::coord_required(&args, "kind")?;
-            let content = Self::coord_required_present(&args, "content")?;
-            let created_by = Self::coord_required(&args, "created_by")?;
+            let kind = Self::coord_required(args, "kind")?;
+            let content = Self::coord_required_present(args, "content")?;
+            let created_by = Self::coord_required(args, "created_by")?;
             self.logstream
                 .put_artifact(&kind, &content, &created_by, args.get("metadata"))
         })();
@@ -1913,7 +1913,7 @@ impl McpServer {
     }
 
     pub async fn mempalace_artifact_get(&self, args: &Value) -> Result<Value> {
-        let artifact_id = match Self::coord_required(&args, "artifact_id") {
+        let artifact_id = match Self::coord_required(args, "artifact_id") {
             Ok(id) => id,
             Err(err) => return Ok(Self::coord_error(err)),
         };
@@ -1926,23 +1926,23 @@ impl McpServer {
 
     pub async fn mempalace_patch_submit(&self, args: &Value) -> Result<Value> {
         let result = (|| -> Result<Value> {
-            let content = Self::coord_required_present(&args, "content")?;
-            let from_agent = Self::coord_required(&args, "from_agent")?;
-            let stream = Self::coord_required(&args, "stream")?;
+            let content = Self::coord_required_present(args, "content")?;
+            let from_agent = Self::coord_required(args, "from_agent")?;
+            let stream = Self::coord_required(args, "stream")?;
             self.logstream.submit_patch(
                 &content,
                 &from_agent,
                 &stream,
-                Self::coord_string(&args, "room")
+                Self::coord_string(args, "room")
                     .as_deref()
                     .or(Some("patches")),
-                Self::coord_string(&args, "to_agent").as_deref(),
-                Self::coord_string(&args, "correlation_id").as_deref(),
-                Self::coord_string(&args, "branch").as_deref(),
-                Self::coord_string(&args, "base_commit").as_deref(),
-                &Self::coord_string(&args, "body").unwrap_or_default(),
+                Self::coord_string(args, "to_agent").as_deref(),
+                Self::coord_string(args, "correlation_id").as_deref(),
+                Self::coord_string(args, "branch").as_deref(),
+                Self::coord_string(args, "base_commit").as_deref(),
+                &Self::coord_string(args, "body").unwrap_or_default(),
                 args.get("metadata"),
-                Self::coord_string(&args, "topic").as_deref(),
+                Self::coord_string(args, "topic").as_deref(),
             )
         })();
         match result {

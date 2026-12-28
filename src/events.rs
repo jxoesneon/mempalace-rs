@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, params_from_iter, Connection};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
@@ -148,8 +148,11 @@ fn required_routing(value: &str, field: &str) -> Result<String> {
 
 fn sanitize_event_type(value: &str) -> Result<String> {
     let value = value.trim();
-    let valid = !value.is_empty() && value.len() <= 64 && value.as_bytes()[0].is_ascii_lowercase()
-        || value.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let first_valid = value
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let valid = !value.is_empty() && value.len() <= 64 && first_valid;
     let valid = valid
         && value.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
