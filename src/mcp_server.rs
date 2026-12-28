@@ -520,6 +520,52 @@ impl McpServer {
         Arc::clone(&self.mesh_estate)
     }
 
+    pub fn node_profile(&self) -> Value {
+        let drawer_count = self
+            .open_vectors_db_readonly()
+            .ok()
+            .flatten()
+            .and_then(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM memories", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .ok()
+            });
+        let replica_id = self.logstream.replica_id();
+        let authored = self
+            .logstream
+            .version_vector()
+            .ok()
+            .and_then(|vector| vector.get(replica_id).copied())
+            .unwrap_or(0);
+        let mut roles = Vec::new();
+        if drawer_count.is_some() {
+            roles.push("replica");
+        }
+        if authored > 0 {
+            roles.push("agents");
+        }
+        roles.push("compute");
+        let accelerator = if self.config.uses_openai_compat_embedder() {
+            json!({
+                "provider": "openai-compat",
+                "embedder": "openai-compat",
+            })
+        } else {
+            json!({
+                "provider": "CPU",
+                "embedder": self.config.embedding_model.trim().to_ascii_lowercase(),
+            })
+        };
+        json!({
+            "roles": roles,
+            "accelerator": accelerator,
+            "drawers": drawer_count,
+            "hardware": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            "advertised_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        })
+    }
+
     /// Serves MCP over stdio until the client disconnects.
     ///
     /// rmcp negotiates the lifecycle per client: pre-2026-07-28 clients open
@@ -1716,6 +1762,19 @@ impl McpServer {
             .ok_or_else(|| anyhow!("Missing required argument: {key}"))
     }
 
+    fn coord_nonnegative_u64(args: &Value, key: &str, default: u64) -> Result<u64> {
+        let message = if key == "limit" {
+            "limit must be a positive integer"
+        } else {
+            "timeout_ms must be a non-negative number"
+        };
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Number(number)) => number.as_u64().ok_or_else(|| anyhow!("{message}")),
+            Some(_) => Err(anyhow!("{message}")),
+        }
+    }
+
     fn coord_error(err: anyhow::Error) -> Value {
         json!({"success": false, "error": err.to_string()})
     }
@@ -1756,9 +1815,6 @@ impl McpServer {
                 &base_commit,
                 &done,
             )?;
-            let task = result.get("task").cloned().unwrap_or_else(|| json!({}));
-            result["correlation_id"] = task.get("correlation_id").cloned().unwrap_or(Value::Null);
-            result["task_event_id"] = task.get("id").cloned().unwrap_or(Value::Null);
             result["success"] = json!(true);
             Ok(result)
         })();
@@ -1811,7 +1867,10 @@ impl McpServer {
     }
 
     pub async fn mempalace_event_list(&self, args: &Value) -> Result<Value> {
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+        let limit = match Self::coord_nonnegative_u64(args, "limit", 50) {
+            Ok(value) => value as usize,
+            Err(err) => return Ok(json!({"error": err.to_string()})),
+        };
         let default_order = if Self::coord_string(args, "since_event_id").is_some() {
             "asc"
         } else {
@@ -1853,11 +1912,14 @@ impl McpServer {
     }
 
     pub async fn mempalace_event_wait(&self, args: &Value) -> Result<Value> {
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(60_000);
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+        let timeout_ms = match Self::coord_nonnegative_u64(args, "timeout_ms", 60_000) {
+            Ok(value) => value,
+            Err(err) => return Ok(json!({"error": err.to_string()})),
+        };
+        let limit = match Self::coord_nonnegative_u64(args, "limit", 50) {
+            Ok(value) => value as usize,
+            Err(err) => return Ok(json!({"error": err.to_string()})),
+        };
         let filter = Self::event_filter_from_args(args, None);
         match self.logstream.wait_events(timeout_ms, &filter, limit).await {
             Ok(mut result) => {
@@ -1885,9 +1947,7 @@ impl McpServer {
             self.logstream.ack_event(
                 &event_id,
                 &from_agent,
-                Self::coord_string(args, "status")
-                    .as_deref()
-                    .or(Some("applied")),
+                Self::coord_string(args, "status").as_deref(),
                 &Self::coord_string(args, "body").unwrap_or_default(),
                 Self::coord_string(args, "topic").as_deref(),
             )
@@ -1966,21 +2026,7 @@ impl McpServer {
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "localhost".to_string());
-        let drawer_count = match self.open_vectors_db_readonly()? {
-            Some(conn) => conn
-                .query_row("SELECT COUNT(*) FROM memories", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap_or(0),
-            None => 0,
-        };
-        let profile = json!({
-            "roles": ["memory-provider"],
-            "accelerator": "cpu",
-            "drawers": drawer_count,
-            "hardware": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-            "advertised_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        });
+        let profile = self.node_profile();
         let mut named_origins = std::collections::HashSet::from([replica_id.clone()]);
         let mut peer_values = Vec::new();
         for peer in &peers {

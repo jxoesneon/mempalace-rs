@@ -8,14 +8,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, params_from_iter, Connection};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::artifacts;
@@ -44,18 +42,9 @@ fn utc_now_iso() -> String {
 }
 
 fn random_hex(bytes: usize) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let seed = format!(
-        "{}:{}:{}:{}",
-        now.as_nanos(),
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-        now.subsec_nanos()
-    );
-    hex::encode(Sha256::digest(seed.as_bytes()))[..bytes * 2].to_string()
+    let mut buf = vec![0_u8; bytes];
+    rand::fill(&mut buf);
+    hex::encode(buf)
 }
 
 fn new_id(prefix: &str) -> String {
@@ -163,6 +152,79 @@ fn sanitize_event_type(value: &str) -> Result<String> {
         ));
     }
     Ok(value.to_string())
+}
+
+fn iso_date_valid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let year = value[0..4].parse::<i32>().ok();
+    let month = value[5..7].parse::<u32>().ok();
+    let day = value[8..10].parse::<u32>().ok();
+    match (year, month, day) {
+        (Some(year), Some(month), Some(day)) => {
+            year >= 1 && chrono::NaiveDate::from_ymd_opt(year, month, day).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn iso_utc_datetime_normalised(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20 && bytes.len() != 25 {
+        return None;
+    }
+    let suffix = &bytes[19..];
+    if suffix != b"Z" && suffix != b"+00:00" {
+        return None;
+    }
+    let stamp = &bytes[..19];
+    if stamp[10] != b'T' || stamp[13] != b':' || stamp[16] != b':' {
+        return None;
+    }
+    if !stamp
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| matches!(index, 4 | 7 | 10 | 13 | 16) || byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let stamp = std::str::from_utf8(stamp).ok()?;
+    if !iso_date_valid(&stamp[..10]) {
+        return None;
+    }
+    let hour = stamp[11..13].parse::<u32>().ok()?;
+    let minute = stamp[14..16].parse::<u32>().ok()?;
+    let second = stamp[17..19].parse::<u32>().ok()?;
+    chrono::NaiveTime::from_hms_opt(hour, minute, second)?;
+    Some(format!("{}Z", &stamp[..19]))
+}
+
+fn sanitize_iso_temporal(value: Option<&str>, field: &str) -> Result<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let value = raw.trim();
+    if iso_date_valid(value) {
+        return Ok(Some(value.to_string()));
+    }
+    if let Some(normalised) = iso_utc_datetime_normalised(value) {
+        return Ok(Some(normalised));
+    }
+    Err(anyhow!(
+        "{field}={value:?} is not a valid ISO-8601 date or UTC datetime (expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)"
+    ))
 }
 
 fn sanitize_status(value: Option<&str>) -> Result<Option<String>> {
@@ -812,15 +874,13 @@ impl Logstream {
             sanitize_routing(filter.since_event_id.as_deref(), "since_event_id", false)?;
         let before_event_id =
             sanitize_routing(filter.before_event_id.as_deref(), "before_event_id", false)?;
-        let since_created_at = sanitize_routing(
-            filter.since_created_at.as_deref(),
-            "since_created_at",
-            false,
-        )?;
+        let since_created_at =
+            sanitize_iso_temporal(filter.since_created_at.as_deref(), "since_created_at")?;
         let order = filter
             .order
             .as_deref()
             .unwrap_or("asc")
+            .trim()
             .to_ascii_lowercase();
         if !matches!(order.as_str(), "asc" | "desc") {
             return Err(anyhow!("order={order:?} must be 'asc' or 'desc'"));

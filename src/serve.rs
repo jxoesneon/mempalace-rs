@@ -533,16 +533,6 @@ fn sync_rejected_or_unauthorized(state: &ServeState, headers: &HeaderMap) -> Opt
     None
 }
 
-fn node_profile() -> Value {
-    json!({
-        "roles": ["memory-provider"],
-        "accelerator": "cpu",
-        "drawers": Value::Null,
-        "hardware": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-        "advertised_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    })
-}
-
 async fn sync_version_vector(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Response {
     if let Some(response) = sync_rejected_or_unauthorized(&state, &headers) {
         return response;
@@ -558,7 +548,7 @@ async fn sync_version_vector(State(state): State<Arc<ServeState>>, headers: Head
                 .into_response()
         }
     };
-    let profile = node_profile();
+    let profile = state.full_mcp.node_profile();
     let profiles = state
         .full_mcp
         .mesh_estate()
