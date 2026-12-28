@@ -6,7 +6,7 @@
 //! operator edits the generated plan.
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -746,21 +746,21 @@ fn legacy_rows(
         return Err(anyhow!("legacy graph has no triples table"));
     }
     let mut stmt = conn.prepare("SELECT subject, predicate, object, valid_from, valid_to, confidence, source_closet, source_file FROM triples")?;
-    Ok(stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, f64>(5).unwrap_or(1.0),
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })?
-        .filter_map(|r| r.ok())
-        .collect())
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, f64>(5).unwrap_or(1.0),
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+    let out = rows.filter_map(|r| r.ok()).collect();
+    drop(stmt);
+    Ok(out)
 }
 
 fn entity_id(name: &str) -> String {

@@ -36,11 +36,9 @@ fn new_revision_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!(
-        "{:x}",
-        sha2::Sha256::digest(format!("{}:{}:{}", utc_now(), std::process::id(), nanos).as_bytes())
-    )[..16]
-        .to_string()
+    let digest =
+        sha2::Sha256::digest(format!("{}:{}:{}", utc_now(), std::process::id(), nanos).as_bytes());
+    hex::encode(digest)[..32].to_string()
 }
 
 fn normalize_metadata(metadata: Option<Value>) -> Value {

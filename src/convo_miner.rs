@@ -671,8 +671,12 @@ pub async fn mine_convos_with_options(
                         let mut stmt = store.db.prepare(
                             "SELECT id FROM memories WHERE source_file = ?1 ORDER BY id",
                         )?;
-                        stmt.query_map(rusqlite::params![source_file], |row| row.get::<_, i64>(0))?
-                            .collect::<rusqlite::Result<Vec<_>>>()?
+                        {
+                            let rows = stmt.query_map(rusqlite::params![source_file], |row| {
+                                row.get::<_, i64>(0)
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        }
                     };
                     for old_id in old_ids {
                         store.delete_memory(old_id)?;
