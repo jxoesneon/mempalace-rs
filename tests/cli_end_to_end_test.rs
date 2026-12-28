@@ -154,7 +154,6 @@ fn test_cli_p0_acceptance_end_to_end() {
     )
     .unwrap();
 
-    // init <dir> --yes --auto-mine --lang en --no-llm
     let init = run_cli(
         &home,
         &palace,
@@ -185,7 +184,6 @@ fn test_cli_p0_acceptance_end_to_end() {
         "auto-mine unexpectedly indexed the gitignored file"
     );
 
-    // mine --mode projects --include-ignored
     let mine = run_cli(
         &home,
         &palace,
@@ -203,7 +201,6 @@ fn test_cli_p0_acceptance_end_to_end() {
         "--include-ignored did not index the gitignored file"
     );
 
-    // wake-up and wakeup both use the embedder-free path.
     let empty_model_cache = tmp.path().join("empty-model-cache");
     fs::create_dir_all(&empty_model_cache).unwrap();
     let wake = run_cli_with_env(
@@ -229,7 +226,6 @@ fn test_cli_p0_acceptance_end_to_end() {
     assert_success(&wake_alias, "wakeup alias");
     assert!(stdout_str(&wake_alias).contains("## L0 — IDENTITY"));
 
-    // export writes a browsable markdown tree.
     let export_dir = tmp.path().join("export-tree");
     let export = run_cli(&home, &palace, &["export", export_dir.to_str().unwrap()]);
     assert_success(&export, "export");
@@ -238,8 +234,6 @@ fn test_cli_p0_acceptance_end_to_end() {
     assert!(exported.contains("NORMAL_MARKER"));
     assert!(exported.contains("IGNORED_MARKER"));
 
-    // Remove one mined source file. Bare --dry-run must report it without mutation;
-    // --apply is intentionally scoped to the wing, matching the upstream safety rule.
     fs::remove_file(project.join("orphan.rs")).unwrap();
     let before_dry = total_memory_count(&palace);
     let sync_dry = run_cli(&home, &palace, &["sync", "--dry-run", "--json"]);
@@ -266,7 +260,6 @@ fn test_cli_p0_acceptance_end_to_end() {
     assert_eq!(memory_count(&palace, "ORPHAN_MARKER"), 0);
     assert!(total_memory_count(&palace) < before_dry);
 
-    // repair --backup writes a palace archive before rebuilding the vector index.
     let repair = run_cli(&home, &palace, &["repair", "--backup"]);
     assert_success(&repair, "repair --backup");
     assert!(stdout_str(&repair).contains("Pre-repair backup written"));
@@ -283,7 +276,6 @@ fn test_cli_p0_acceptance_end_to_end() {
         "repair backup did not contain the palace vectors.db"
     );
 
-    // repair-status and integrity-check are read-only health commands.
     let repair_status = run_cli(&home, &palace, &["repair-status", "--json"]);
     assert_success(&repair_status, "repair-status");
     let repair_json: Value = serde_json::from_str(&stdout_str(&repair_status)).unwrap();
@@ -295,7 +287,6 @@ fn test_cli_p0_acceptance_end_to_end() {
     let integrity_json: Value = serde_json::from_str(&stdout_str(&integrity)).unwrap();
     assert_eq!(integrity_json["ok"], true);
 
-    // instructions search succeeds both as the built-in instruction renderer and as a query.
     let instructions_bare = run_cli(&home, &palace, &["instructions", "search"]);
     assert_success(&instructions_bare, "instructions search");
     assert!(stdout_str(&instructions_bare).contains("SEARCH:"));
@@ -318,8 +309,6 @@ fn test_mempalace_bin_aliases_are_packaged() {
     assert_success(&version, "mempalace --version");
     assert!(stdout_str(&version).contains("mempalace"));
 
-    // mempalace-mcp is a long-running stdio server when executed; packaging is
-    // verified here without launching a server that would intentionally block.
     let mcp = alias_bin_path("mempalace-mcp");
     assert!(mcp.exists(), "mempalace-mcp alias was not built");
 }
