@@ -115,6 +115,9 @@ fn audit_json_fail_under_zero_emits_valid_json() -> Result<()> {
     let output = cmd
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        // CI sets MEMPALACE_TEST_MODE=1 for in-process CLI tests; the spawned
+        // binary must not inherit it or run_app returns before dispatching.
+        .env_remove("MEMPALACE_TEST_MODE")
         .arg("--palace")
         .arg(config.palace_dir())
         .arg("audit")
