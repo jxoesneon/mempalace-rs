@@ -362,7 +362,82 @@ pub struct MineOptions {
     pub dry_run: bool,
 }
 
+fn storage_path_for_config(config: &MempalaceConfig) -> String {
+    let palace_path = Path::new(&config.palace_path);
+    if palace_path.is_dir() {
+        palace_path.join("palace.db").to_string_lossy().to_string()
+    } else {
+        config.palace_path.clone()
+    }
+}
+
+/// Route a project mine write according to the configured write-routing
+/// policy. The daemon branch submits authenticated queue work and does not
+/// write inline; the direct branch delegates to `mine_project_direct`.
 pub async fn mine_project(
+    dir: &str,
+    storage: &Storage,
+    config: &MempalaceConfig,
+    options: MineOptions,
+) -> Result<()> {
+    let decision = crate::write_routing::choose_mine_write_route(config).await;
+    if decision.is_blocked() {
+        anyhow::bail!(
+            "write routing policy requires the daemon, but no authenticated daemon is available"
+        );
+    }
+
+    if decision.use_daemon() {
+        let payload = serde_json::json!({
+            "source": dir,
+            "mode": "project",
+            "wing": options.wing_override.clone(),
+            "agent": options.agent.clone(),
+            "limit": options.limit,
+            "dry_run": options.dry_run,
+            "no_gitignore": options.no_gitignore,
+            "config_dir": config.config_dir.to_string_lossy().to_string(),
+            "palace_path": config.palace_path.clone(),
+            "storage_path": storage_path_for_config(config),
+        });
+        let job = crate::daemon::submit_job("mine", payload, config, true, None).await?;
+        if crate::daemon::job_deferred_by_lock(&job) {
+            anyhow::bail!(
+                "daemon job {} is queued behind the palace write lock and will run when the holder exits",
+                job.id
+            );
+        }
+        if job.state != "succeeded" {
+            let message = job
+                .error
+                .as_ref()
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("daemon mine job failed");
+            anyhow::bail!("daemon mine job {} failed: {}", job.id, message);
+        }
+        println!("  ✓ Daemon job {} completed mine", job.id);
+        return Ok(());
+    }
+
+    mine_project_direct(dir, storage, config, options).await
+}
+
+/// Direct project mining path. Daemon workers call this after the job has
+/// been claimed so queue submission cannot recurse.
+pub async fn mine_project_direct(
+    dir: &str,
+    storage: &Storage,
+    config: &MempalaceConfig,
+    options: MineOptions,
+) -> Result<()> {
+    mine_project_direct_sync(dir, storage, config, options)
+}
+
+/// Synchronous implementation used by the daemon worker. Keeping this
+/// separate prevents the queue task from capturing non-`Sync` SQLite-backed
+/// storage references inside an async future.
+pub fn mine_project_direct_sync(
     dir: &str,
     storage: &Storage,
     config: &MempalaceConfig,
@@ -376,6 +451,14 @@ pub async fn mine_project(
         ));
     }
     let project_path = project_path_raw.canonicalize()?;
+    let _write_guard = if options.dry_run {
+        None
+    } else {
+        Some(
+            crate::write_routing::try_acquire_write_lock(&config.config_dir)
+                .map_err(anyhow::Error::from)?,
+        )
+    };
 
     let files = get_mineable_files(&project_path, options.no_gitignore);
     if files.is_empty() {

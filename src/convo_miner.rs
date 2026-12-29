@@ -292,7 +292,74 @@ pub fn process_convo_file(content: &str, wing: &str, source_file: &str) -> Optio
     Some(prepare_convo_documents(chunks, wing, &room, source_file))
 }
 
+fn convo_storage_path_for_config(config: &MempalaceConfig) -> String {
+    let palace_path = Path::new(&config.palace_path);
+    if palace_path.is_dir() {
+        palace_path.join("palace.db").to_string_lossy().to_string()
+    } else {
+        config.palace_path.clone()
+    }
+}
+
+/// Route a conversation mine write according to the configured write-routing
+/// policy. Daemon selection submits queue work instead of writing inline.
 pub async fn mine_convos(
+    dir: &str,
+    storage: &Storage,
+    config: &MempalaceConfig,
+    wing_override: Option<&str>,
+) -> Result<()> {
+    let decision = crate::write_routing::choose_mine_write_route(config).await;
+    if decision.is_blocked() {
+        anyhow::bail!(
+            "write routing policy requires the daemon, but no authenticated daemon is available"
+        );
+    }
+
+    if decision.use_daemon() {
+        let payload = serde_json::json!({
+            "source": dir,
+            "mode": "convos",
+            "wing": wing_override,
+            "config_dir": config.config_dir.to_string_lossy().to_string(),
+            "palace_path": config.palace_path.clone(),
+            "storage_path": convo_storage_path_for_config(config),
+        });
+        let job = crate::daemon::submit_job("mine", payload, config, true, None).await?;
+        if crate::daemon::job_deferred_by_lock(&job) {
+            anyhow::bail!(
+                "daemon job {} is queued behind the palace write lock and will run when the holder exits",
+                job.id
+            );
+        }
+        if job.state != "succeeded" {
+            let message = job
+                .error
+                .as_ref()
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("daemon mine job failed");
+            anyhow::bail!("daemon mine job {} failed: {}", job.id, message);
+        }
+        println!("  ✓ Daemon job {} completed conversation mine", job.id);
+        return Ok(());
+    }
+
+    mine_convos_direct(dir, storage, config, wing_override).await
+}
+
+/// Direct conversation mining path used by daemon workers after claiming a job.
+pub async fn mine_convos_direct(
+    dir: &str,
+    storage: &Storage,
+    config: &MempalaceConfig,
+    wing_override: Option<&str>,
+) -> Result<()> {
+    mine_convos_direct_sync(dir, storage, config, wing_override)
+}
+
+/// Synchronous implementation used by the daemon worker.
+pub fn mine_convos_direct_sync(
     dir: &str,
     _storage: &Storage,
     config: &MempalaceConfig,
@@ -303,6 +370,10 @@ pub async fn mine_convos(
         return Ok(());
     }
     let convo_path = convo_path_raw.canonicalize()?;
+    let _write_guard = Some(
+        crate::write_routing::try_acquire_write_lock(&config.config_dir)
+            .map_err(anyhow::Error::from)?,
+    );
 
     let files = get_mineable_convo_files(&convo_path);
     if files.is_empty() {

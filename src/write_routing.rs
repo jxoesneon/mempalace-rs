@@ -4,6 +4,7 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,6 +198,107 @@ pub fn choose_write_route(
     }
 }
 
+pub const LOCK_REFUSAL_ERROR_CLASS: &str = "LockHeldByOtherProcess";
+
+/// Error returned when another writer holds the palace write lock.
+#[derive(Debug, Clone)]
+pub struct WriteLockHeld {
+    pub path: PathBuf,
+}
+
+impl fmt::Display for WriteLockHeld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "palace write lock held by another process: {}",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for WriteLockHeld {}
+
+/// Cross-process write-lock guard. The OS lock is released when dropped.
+///
+/// This is the Rust port of the non-blocking writer lease used by upstream
+/// `mempalace/palace/palace_lock.py`. Acquisition uses `try_lock`, so
+/// contenders fail instead of waiting and daemon workers can defer the job.
+pub struct WriteLockGuard {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl WriteLockGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WriteLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        // Keep the rendezvous file in place. Because contention is governed by
+        // the OS lock rather than file existence, a persisted empty lock file is
+        // harmless and unlinking it would create a POSIX stale-inode race.
+    }
+}
+
+pub fn write_lock_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("palace.write.lock")
+}
+
+pub fn try_acquire_write_lock(
+    config_dir: &Path,
+) -> std::result::Result<WriteLockGuard, WriteLockHeld> {
+    let path = write_lock_path(config_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|_| WriteLockHeld { path: path.clone() })?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(WriteLockHeld { path });
+        }
+        Err(std::fs::TryLockError::Error(_)) => {
+            return Err(WriteLockHeld { path });
+        }
+    }
+    use std::io::Write;
+    let metadata = serde_json::json!({
+        "pid": std::process::id(),
+        "acquired_at": chrono::Utc::now().to_rfc3339(),
+    });
+    let mut file = file;
+    let _ = writeln!(file, "{}", metadata);
+    Ok(WriteLockGuard {
+        path,
+        file: Some(file),
+    })
+}
+
+/// Resolve the route for one mine write using the configured policy and the
+/// live daemon state. Unlike interactive upstream CLI startup, this Rust port
+/// never implicitly spawns a daemon from inside a library write path.
+pub async fn choose_mine_write_route(
+    config: &crate::config::MempalaceConfig,
+) -> WriteRoutingDecision {
+    let daemon_available = crate::daemon::daemon_available(config).await;
+    choose_write_route(config.write_routing_policy, daemon_available, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +366,15 @@ mod tests {
         assert_eq!(d.target, WriteRoutingTarget::Blocked);
         assert!(d.is_blocked());
         assert_eq!(d.reason, "daemon-required-unavailable");
+    }
+
+    #[test]
+    fn test_write_lock_is_nonblocking_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = try_acquire_write_lock(dir.path()).unwrap();
+        assert!(try_acquire_write_lock(dir.path()).is_err());
+        drop(first);
+        let second = try_acquire_write_lock(dir.path()).unwrap();
+        drop(second);
     }
 }

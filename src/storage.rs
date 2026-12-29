@@ -641,15 +641,13 @@ impl Storage {
         config: &MempalaceConfig,
         wing: Option<String>,
     ) -> Result<()> {
-        if let Ok(vs) = open_vector_storage(config) {
-            if let Ok(records) = vs.get_memories(wing.as_deref(), None, usize::MAX) {
-                tracing::info!("🗜  Compressing Drawers");
-                for record in records {
-                    let compressed = crate::dialect::AAAKContext::compress(&record.text_content);
-                    tracing::info!("{}", compressed);
-                }
-            }
-        }
+        crate::compress::compress_drawers(
+            config,
+            crate::compress::CompressOptions {
+                wing,
+                ..crate::compress::CompressOptions::default()
+            },
+        )?;
         Ok(())
     }
 

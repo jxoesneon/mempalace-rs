@@ -72,6 +72,10 @@ enum Commands {
     Compress {
         #[arg(short, long)]
         wing: Option<String>,
+        #[arg(long, help = "Preview compression without storing")]
+        dry_run: bool,
+        #[arg(long, help = "Entity config JSON (e.g. entities.json)")]
+        config: Option<String>,
     },
     #[command(about = "Show L0 + L1 wake-up context (~600-900 tokens)")]
     Wakeup {
@@ -218,8 +222,19 @@ Call `mempalace_status` periodically to understand your context window budget an
             "#;
             println!("{}", instructions.trim());
         }
-        Commands::Compress { wing } => {
-            storage.compress_drawers(&config, wing).await?;
+        Commands::Compress {
+            wing,
+            dry_run,
+            config: entity_config,
+        } => {
+            mempalace_rs::compress::compress_drawers(
+                &config,
+                mempalace_rs::compress::CompressOptions {
+                    wing,
+                    dry_run,
+                    config_path: entity_config.map(std::path::PathBuf::from),
+                },
+            )?;
         }
         Commands::Wakeup { wing } => {
             let result = searcher.wake_up(wing).await?;

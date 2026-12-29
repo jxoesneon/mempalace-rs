@@ -9,6 +9,7 @@ pub mod benchmark;
 pub mod benchmarks;
 pub mod closet_llm;
 pub mod collision_scan;
+pub mod compress;
 pub mod config;
 pub mod convo_miner;
 pub mod convo_scanner;
