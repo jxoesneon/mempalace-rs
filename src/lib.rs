@@ -29,6 +29,7 @@ pub mod fact_checker;
 pub mod format_miner;
 pub mod general_extractor;
 pub mod hallways;
+pub mod hook_automation;
 pub mod hooks_cli;
 pub mod i18n;
 pub mod instructions_cli;

@@ -471,21 +471,27 @@ impl McpServer {
                         "type": "object",
                         "properties": {
                             "agent": { "type": "string" },
-                            "content": { "type": "string" }
+                            "agent_name": { "type": "string" },
+                            "content": { "type": "string" },
+                            "entry": { "type": "string" },
+                            "topic": { "type": "string", "default": "general" },
+                            "wing": { "type": "string" }
                         },
-                        "required": ["agent", "content"]
+                        "required": ["agent_name"]
                     }
                 },
                 {
                     "name": "mempalace_diary_read",
-                    "description": "Read recent entries from an agent's chronological journal. Returns last N entries (default 5) in reverse chronological order. Use to recall recent agent activities, decisions, or context from previous sessions. Essential for maintaining continuity across invocations.",
+                    "description": "Read recent entries from an agent's chronological journal. Returns the last N entries (default 10) in chronological order. Use to recall recent agent activities, decisions, or context from previous sessions. Essential for maintaining continuity across invocations.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "agent": { "type": "string" },
-                            "last_n": { "type": "integer", "default": 5 }
+                            "agent_name": { "type": "string" },
+                            "last_n": { "type": "integer", "default": 10 },
+                            "wing": { "type": "string" }
                         },
-                        "required": ["agent"]
+                        "required": ["agent_name"]
                     }
                 },
                 {
@@ -862,34 +868,50 @@ impl McpServer {
     pub async fn mempalace_diary_write(&self, args: &Value) -> Result<Value> {
         let agent_input = args["agent"]
             .as_str()
+            .or_else(|| args["agent_name"].as_str())
             .ok_or_else(|| anyhow!("Missing agent"))?;
 
         // Round 4 Fix: Sanitize and Tag Agent Identity to prevent spoofing
         // We enforce a "(via MCP)" suffix for all entries written through this interface
         let agent = tag_via_mcp(agent_input);
 
-        let content = args["content"]
+        let content = args["entry"]
             .as_str()
+            .or_else(|| args["content"].as_str())
             .or_else(|| args["summary"].as_str())
-            .ok_or_else(|| anyhow!("Missing content or summary"))?;
+            .ok_or_else(|| anyhow!("Missing entry, content, or summary"))?;
+        let topic = args["topic"].as_str().unwrap_or("general");
+        let wing = args["wing"].as_str();
 
-        diary::write_diary(&agent, content)?;
-        Ok(json!({ "status": "success", "agent": agent }))
+        let write = diary::write_palace_diary(&self.config, &agent, content, topic, wing)?;
+        Ok(json!({
+            "status": "success",
+            "success": true,
+            "agent": write.agent,
+            "topic": write.topic,
+            "wing": write.wing,
+            "entry_id": write.entry_id,
+            "chunks": write.chunks,
+            "timestamp": write.timestamp,
+            "memory_ids": write.memory_ids
+        }))
     }
 
     pub async fn mempalace_diary_read(&self, args: &Value) -> Result<Value> {
         let agent_input = args["agent"]
             .as_str()
+            .or_else(|| args["agent_name"].as_str())
             .ok_or_else(|| anyhow!("Missing agent"))?;
-        let last_n = args["last_n"].as_u64().unwrap_or(5).min(1000) as usize;
+        let last_n = args["last_n"].as_u64().unwrap_or(10).min(100) as usize;
+        let wing = args["wing"].as_str();
 
         // Reads must apply the same "(via MCP)" tagging mempalace_diary_write
         // enforces, or a caller who never learns the tagged form (for example
         // one following an agent-identity convention documented elsewhere)
         // gets an empty result for entries that do exist.
         let agent = tag_via_mcp(agent_input);
-        let entries = diary::read_diary(&agent, last_n)?;
-        Ok(json!({ "entries": entries }))
+        let entries = diary::read_palace_diary(&self.config, &agent, last_n, wing)?;
+        Ok(json!({ "entries": entries, "total": entries.len(), "showing": entries.len() }))
     }
 
     pub async fn mempalace_prune(&self, args: &Value) -> Result<Value> {
@@ -1193,12 +1215,6 @@ mod tests {
     async fn test_diary_write_and_read_round_trip_with_untagged_agent_name() {
         let (config, _td) = setup_test();
         let server = McpServer::new_test(config);
-
-        // diary::{write,read}_diary resolve $HOME independently of
-        // MempalaceConfig's own config_dir, so isolate them here the same
-        // way diary.rs's own test does.
-        let diary_home = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", diary_home.path());
 
         let write_args = json!({ "agent": "round-trip-agent", "content": "hello" });
         server.mempalace_diary_write(&write_args).await.unwrap();

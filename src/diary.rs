@@ -1,7 +1,8 @@
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, Connection, Result as SqlResult};
+use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -10,6 +11,10 @@ pub struct DiaryEntry {
     pub agent: String,
     pub content: String,
     pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wing: Option<String>,
 }
 
 pub struct Diary {
@@ -82,6 +87,8 @@ impl Diary {
                 agent: row.get(1)?,
                 content: row.get(2)?,
                 timestamp: row.get(3)?,
+                topic: None,
+                wing: None,
             })
         })?;
 
@@ -107,6 +114,8 @@ impl Diary {
                 agent: row.get(1)?,
                 content: row.get(2)?,
                 timestamp: row.get(3)?,
+                topic: None,
+                wing: None,
             })
         })?;
 
@@ -155,17 +164,429 @@ pub fn get_diary_path() -> String {
 }
 
 pub fn write_diary(agent: &str, content: &str) -> Result<()> {
-    let path = get_diary_path();
-    let diary = Diary::new(&path)?;
-    let id = diary.write_entry(agent, content)?;
-    tracing::info!("✓ Diary entry {} written for agent {}", id, agent);
+    let config = crate::config::MempalaceConfig::default();
+    let write = write_palace_diary(&config, agent, content, "general", None)?;
+    tracing::info!(
+        "✓ Diary entry {} written for agent {} in wing {}",
+        write.entry_id,
+        write.agent,
+        write.wing
+    );
     Ok(())
 }
 
 pub fn read_diary(agent: &str, last_n: usize) -> Result<Vec<DiaryEntry>> {
-    let path = get_diary_path();
-    let diary = Diary::new(&path)?;
-    diary.read_entries(agent, last_n)
+    let config = crate::config::MempalaceConfig::default();
+    read_palace_diary(&config, agent, last_n, None)
+}
+
+/// Result returned for a diary entry filed into the searchable palace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PalaceDiaryWrite {
+    pub entry_id: String,
+    pub agent: String,
+    pub topic: String,
+    pub wing: String,
+    pub chunks: usize,
+    pub memory_ids: Vec<i64>,
+    pub timestamp: String,
+}
+
+fn norm_agent(value: &str) -> String {
+    let v = value.trim().to_lowercase();
+    if v.is_empty() {
+        "agent".into()
+    } else {
+        v
+    }
+}
+
+fn agent_key(value: &str) -> String {
+    let normalized = norm_agent(value);
+    normalized
+        .strip_suffix(" (via mcp)")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+fn norm_topic(value: &str) -> String {
+    let v = value.trim().to_lowercase();
+    if v.is_empty() {
+        "general".into()
+    } else {
+        v
+    }
+}
+
+fn norm_wing(value: &str) -> String {
+    let mut slug = String::new();
+    for c in value.trim().to_lowercase().chars().take(120) {
+        if c == ' ' || c == '-' {
+            slug.push('_');
+        } else if c.is_alphanumeric() || c == '_' || c == '.' || c == '\'' {
+            slug.push(c);
+        } else {
+            slug.push('_');
+        }
+    }
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
+    }
+    let slug = slug
+        .trim_matches(|c| c == '_' || c == '.' || c == '\'')
+        .to_string();
+    if slug.is_empty() {
+        "general".into()
+    } else {
+        slug
+    }
+}
+
+fn enc(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
+}
+
+fn dec(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(n) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn exact_chunks(content: &str, chunk_size: usize) -> Vec<String> {
+    let size = chunk_size.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < content.len() {
+        let mut end = (start + size).min(content.len());
+        while end < content.len() && !content.is_char_boundary(end) {
+            end += 1;
+        }
+        chunks.push(content[start..end].to_string());
+        start = end;
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+fn diary_source(
+    agent: &str,
+    topic: &str,
+    entry_id: &str,
+    chunk_index: usize,
+    timestamp: &str,
+) -> String {
+    format!(
+        "diary://{}/{}/{}/{}?ts={}",
+        enc(agent),
+        enc(topic),
+        enc(entry_id),
+        chunk_index,
+        enc(timestamp)
+    )
+}
+
+fn parse_diary_source(source: &str) -> Option<(String, String, String, usize, String)> {
+    let rest = source.strip_prefix("diary://")?;
+    let (identity, ts) = rest.split_once("?ts=").unwrap_or((rest, ""));
+    let parts: Vec<&str> = identity.split('/').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some((
+        dec(parts[0]),
+        dec(parts[1]),
+        dec(parts[2]),
+        parts[3].parse().ok()?,
+        dec(ts),
+    ))
+}
+
+fn wing_for(agent: &str, wing: Option<&str>) -> String {
+    wing.map(norm_wing)
+        .unwrap_or_else(|| format!("wing_{}", norm_wing(agent).replace('-', "_")))
+}
+
+fn open_vectors(
+    config: &crate::config::MempalaceConfig,
+) -> Result<crate::vector_storage::VectorStorage> {
+    std::fs::create_dir_all(&config.config_dir)?;
+    crate::vector_storage::VectorStorage::new(
+        config.config_dir.join("vectors.db"),
+        config.config_dir.join("vectors.usearch"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_chunks(
+    vs: &mut crate::vector_storage::VectorStorage,
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    content: &str,
+    topic: &str,
+    wing: Option<&str>,
+    entry_id: Option<String>,
+    timestamp: Option<String>,
+) -> Result<PalaceDiaryWrite> {
+    let agent = norm_agent(agent);
+    let topic = norm_topic(topic);
+    let wing = wing_for(&agent, wing);
+    let timestamp = timestamp.unwrap_or_else(|| Utc::now().to_rfc3339());
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let hash = hex::encode(hasher.finalize());
+    let entry_id = entry_id.unwrap_or_else(|| {
+        format!(
+            "diary_{}_{}_{}",
+            wing,
+            Utc::now().format("%Y%m%d_%H%M%S%.6f"),
+            &hash[..12]
+        )
+    });
+    let (chunk_size, _) = config.validate_chunk_config();
+    let chunks = exact_chunks(content, chunk_size);
+    let sources = chunks
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| Some(diary_source(&agent, &topic, &entry_id, idx, &timestamp)))
+        .collect::<Vec<_>>();
+    let count = chunks.len();
+    let memory_ids = vs.add_memories_batch(
+        chunks.clone(),
+        vec![wing.clone(); count],
+        vec!["diary".to_string(); count],
+        sources,
+        vec![None; count],
+    )?;
+    vs.save_index(config.config_dir.join("vectors.usearch"))?;
+    Ok(PalaceDiaryWrite {
+        entry_id,
+        agent,
+        topic,
+        wing,
+        chunks: chunks.len(),
+        memory_ids,
+        timestamp,
+    })
+}
+
+/// Write a diary entry as searchable palace drawer chunks. This ports the
+/// semantics of upstream `mempalace/mcp_server/tools_diary.py`: room is
+/// `diary`, writes are wing/topic scoped, and large entries are chunked.
+pub fn write_palace_diary(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    content: &str,
+    topic: &str,
+    wing: Option<&str>,
+) -> Result<PalaceDiaryWrite> {
+    let _ = migrate_legacy_diary(config)?;
+    let mut vs = open_vectors(config)?;
+    write_chunks(&mut vs, config, agent, content, topic, wing, None, None)
+}
+
+fn source_exists(db_path: &Path, source: &str) -> bool {
+    let Ok(conn) = Connection::open(db_path) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 1 FROM memories WHERE source_file = ?1 LIMIT 1",
+        params![source],
+        |_| Ok(()),
+    )
+    .optional()
+    .unwrap_or(None)
+    .is_some()
+}
+
+/// Import legacy `diary.db` rows on first palace use. The SQLite file remains
+/// intact for backup compatibility. Stable `legacy_sqlite_<id>` source URIs
+/// make migration idempotent; `diary_palace_migration.json` is an operator
+/// diagnostic rather than the correctness mechanism.
+pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<usize> {
+    let db_path = config.config_dir.join("diary.db");
+    if !db_path.exists() {
+        return Ok(0);
+    }
+    let conn = Connection::open(&db_path)?;
+    let mut stmt =
+        conn.prepare("SELECT id, agent, content, timestamp FROM diary_entries ORDER BY id ASC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row?);
+    }
+    drop(stmt);
+    drop(conn);
+
+    let vectors_db = config.config_dir.join("vectors.db");
+    let pending: Vec<_> = entries
+        .into_iter()
+        .filter(|(id, agent, _, timestamp)| {
+            let agent = norm_agent(agent);
+            let entry_id = format!("legacy_sqlite_{id}");
+            !source_exists(
+                &vectors_db,
+                &diary_source(&agent, "general", &entry_id, 0, timestamp),
+            )
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let mut vs = open_vectors(config)?;
+    let mut imported = 0;
+    for (id, agent, content, timestamp) in pending {
+        write_chunks(
+            &mut vs,
+            config,
+            &agent,
+            &content,
+            "general",
+            None,
+            Some(format!("legacy_sqlite_{id}")),
+            Some(timestamp),
+        )?;
+        imported += 1;
+    }
+    std::fs::write(
+        config.config_dir.join("diary_palace_migration.json"),
+        format!(
+            "{{\"imported\":{},\"migrated_at\":\"{}\"}}\n",
+            imported,
+            Utc::now().to_rfc3339()
+        ),
+    )?;
+    Ok(imported)
+}
+
+/// Read diary entries from palace drawers, reconstructing chunked entries.
+/// `wing=None` spans all wings, matching upstream diary-read ergonomics.
+pub fn read_palace_diary(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    last_n: usize,
+    wing: Option<&str>,
+) -> Result<Vec<DiaryEntry>> {
+    let _ = migrate_legacy_diary(config)?;
+    let db_path = config.config_dir.join("vectors.db");
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let wanted_agent = agent_key(agent);
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, text_content, wing, source_file FROM memories
+         WHERE room = 'diary' ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        ))
+    })?;
+
+    #[derive(Default)]
+    struct Group {
+        first_id: i64,
+        timestamp: String,
+        topic: String,
+        wing: String,
+        chunks: Vec<(usize, String)>,
+    }
+    let mut order = Vec::<String>::new();
+    let mut groups = std::collections::HashMap::<String, Group>::new();
+    for row in rows {
+        let (id, text, row_wing, source) = row?;
+        if wing.map(|w| row_wing != norm_wing(w)).unwrap_or(false) {
+            continue;
+        }
+        let Some((source_agent, topic, entry_id, chunk_idx, timestamp)) =
+            parse_diary_source(&source)
+        else {
+            continue;
+        };
+        if agent_key(&source_agent) != wanted_agent {
+            continue;
+        }
+        if !groups.contains_key(&entry_id) {
+            order.push(entry_id.clone());
+        }
+        let group = groups.entry(entry_id).or_default();
+        if group.first_id == 0 {
+            group.first_id = id;
+        }
+        if group.timestamp.is_empty() {
+            group.timestamp = timestamp;
+        }
+        if group.topic.is_empty() {
+            group.topic = topic;
+        }
+        if group.wing.is_empty() {
+            group.wing = row_wing;
+        }
+        group.chunks.push((chunk_idx, text));
+    }
+
+    let mut ordered: Vec<Group> = order
+        .into_iter()
+        .filter_map(|entry_id| groups.remove(&entry_id))
+        .collect();
+    ordered.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| b.first_id.cmp(&a.first_id))
+    });
+    ordered.truncate(last_n.max(1));
+    ordered.reverse();
+
+    let mut entries = Vec::new();
+    for mut group in ordered {
+        group.chunks.sort_by_key(|(idx, _)| *idx);
+        entries.push(DiaryEntry {
+            id: group.first_id,
+            agent: wanted_agent.clone(),
+            content: group.chunks.into_iter().map(|(_, text)| text).collect(),
+            timestamp: group.timestamp,
+            topic: Some(group.topic),
+            wing: Some(group.wing),
+        });
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -266,23 +687,13 @@ mod tests {
 
     #[test]
     fn test_diary_public_functions() {
-        let temp_dir = std::env::temp_dir().join("mempalace_diary_test");
-        let _ = std::fs::create_dir_all(&temp_dir);
-
-        std::env::set_var("HOME", &temp_dir);
-
-        // Clean up any existing test diary database
-        let diary_db = temp_dir.join(".mempalace").join("diary.db");
-        let _ = std::fs::remove_file(&diary_db);
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", temp_dir.path());
 
         write_diary("public-agent", "Public entry").unwrap();
 
         let entries = read_diary("public-agent", 5).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].content, "Public entry");
-
-        // Cleanup
-        let _ = std::fs::remove_file(&diary_db);
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

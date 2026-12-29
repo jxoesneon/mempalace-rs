@@ -105,12 +105,30 @@ enum Commands {
     },
     #[command(name = "mcp-server", about = "Run the MCP server over stdio")]
     McpServer,
+    #[command(about = "Run harness hook automation")]
+    Hook {
+        #[command(subcommand)]
+        command: HookCommands,
+    },
 
     #[command(about = "Run evaluations and benchmarks")]
     Benchmark {
         #[command(subcommand)]
         bench_type: BenchCommands,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HookCommands {
+    #[command(about = "Run a harness hook using the JSON payload on stdin")]
+    Run {
+        #[arg(long)]
+        hook: String,
+        #[arg(long, default_value = "claude-code")]
+        harness: String,
+    },
+    #[command(about = "Internal detached diary checkpoint worker", hide = true)]
+    CheckpointWorker { payload_path: String },
 }
 
 #[derive(Subcommand)]
@@ -272,6 +290,20 @@ Call `mempalace_status` periodically to understand your context window budget an
         Commands::McpServer => {
             mempalace_rs::mcp_server::run_mcp_server().await?;
         }
+        Commands::Hook { command } => match command {
+            HookCommands::Run { hook, harness } => {
+                let output =
+                    mempalace_rs::hook_automation::run_hook_from_stdin(&hook, &harness, &config)?;
+                println!("{}", serde_json::to_string(&output)?);
+            }
+            HookCommands::CheckpointWorker { payload_path } => {
+                mempalace_rs::hook_automation::process_diary_checkpoint_file(
+                    std::path::Path::new(&payload_path),
+                    &config,
+                )
+                .await?;
+            }
+        },
         Commands::WriteRouting {
             policy,
             daemon_available,
