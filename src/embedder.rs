@@ -279,6 +279,16 @@ fn memory_row_count(conn: &Connection) -> Result<u64> {
     .context("failed to count memories while checking embedder identity")
 }
 
+fn ensure_palace_meta_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS palace_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )
+    .context("failed to create palace metadata table")
+}
+
 /// Read both embedder identity fields from `palace_meta`.
 pub fn read_palace_embedder_identity(conn: &Connection) -> Result<Option<EmbedderIdentity>> {
     let model: Option<String> = conn
@@ -323,6 +333,7 @@ pub fn write_palace_embedder_identity(
     conn: &Connection,
     identity: &EmbedderIdentity,
 ) -> Result<()> {
+    ensure_palace_meta_table(conn)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT OR REPLACE INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
@@ -348,6 +359,7 @@ pub fn validate_or_record_palace_embedder_identity(
             "active embedder identity is incomplete; refusing to open vector storage"
         ));
     }
+    ensure_palace_meta_table(conn)?;
 
     let Some(stored) = read_palace_embedder_identity(conn)? else {
         if memory_row_count(conn)? == 0 {
