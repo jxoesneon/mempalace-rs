@@ -1,11 +1,12 @@
 use anyhow::Result;
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{EmbeddingModel, ModelTrait, TextEmbedding, TextInitOptions};
 use lazy_static::lazy_static;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 lazy_static! {
-    static ref GLOBAL_EMBEDDER: Mutex<Option<Arc<Mutex<TextEmbedding>>>> = Mutex::new(None);
+    static ref GLOBAL_EMBEDDER: Mutex<Option<(String, Arc<Mutex<TextEmbedding>>)>> =
+        Mutex::new(None);
 }
 
 pub struct EmbedderFactory;
@@ -16,7 +17,13 @@ impl EmbedderFactory {
     pub fn get_embedder() -> Result<Arc<Mutex<TextEmbedding>>> {
         let mut guard = GLOBAL_EMBEDDER.lock().unwrap();
 
-        if let Some(emb) = &*guard {
+        let requested_model = configured_fastembed_model()?;
+        if let Some((active_model, emb)) = &*guard {
+            if active_model != &requested_model {
+                return Err(anyhow::anyhow!(
+                    "Embedder model mismatch: process initialized '{active_model}', requested '{requested_model}'. Restart the process after changing MEMPALACE_EMBEDDER_MODEL."
+                ));
+            }
             return Ok(emb.clone());
         }
 
@@ -38,8 +45,15 @@ impl EmbedderFactory {
                     .filter(|p| p.exists())
             });
 
-        let mut init_opts =
-            TextInitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(false);
+        let (model, dimensions) = parse_fastembed_model(&requested_model)?;
+        let expected_dimensions = configured_embedding_dimensions();
+        if dimensions != expected_dimensions {
+            return Err(anyhow::anyhow!(
+                "Embedding dimension mismatch: model '{requested_model}' produces {dimensions} dimensions, but this palace expects {expected_dimensions}. Rebuild the palace index or choose a {expected_dimensions}-dimension model."
+            ));
+        }
+
+        let mut init_opts = TextInitOptions::new(model).with_show_download_progress(false);
 
         if let Some(cache) = cache_dir {
             init_opts = init_opts.with_cache_dir(cache);
@@ -54,7 +68,77 @@ impl EmbedderFactory {
         };
 
         let arc_emb = Arc::new(Mutex::new(emb));
-        *guard = Some(arc_emb.clone());
+        *guard = Some((requested_model, arc_emb.clone()));
         Ok(arc_emb)
+    }
+}
+
+/// Parse a fastembed model name and return the concrete model and output
+/// dimension. Names are case-insensitive because fastembed uses variant names.
+pub fn parse_fastembed_model(name: &str) -> Result<(EmbeddingModel, usize)> {
+    let normalized = match name.trim().to_ascii_lowercase().as_str() {
+        "" | "minilm" => "AllMiniLML6V2".to_string(),
+        "embeddinggemma" => "EmbeddingGemma300M".to_string(),
+        other => other.to_string(),
+    };
+    if matches!(normalized.as_str(), "openai" | "openai-compat") {
+        return Err(anyhow::anyhow!(
+            "openai-compat is an HTTP embedding provider, not a fastembed model; use embedder_openai::OpenAiCompatEmbedder"
+        ));
+    }
+    let model: EmbeddingModel = normalized.parse().map_err(|e: String| {
+        anyhow::anyhow!(
+            "Unknown embedding model '{name}'. Use a fastembed EmbeddingModel variant, 'minilm', 'embeddinggemma', or 'openai-compat': {e}"
+        )
+    })?;
+    let dimensions = <EmbeddingModel as ModelTrait>::get_model_info(&model)
+        .map(|info| info.dim)
+        .ok_or_else(|| anyhow::anyhow!("No fastembed dimension metadata for '{name}'"))?;
+    Ok((model, dimensions))
+}
+
+fn configured_fastembed_model() -> Result<String> {
+    if let Ok(value) = std::env::var("MEMPALACE_EMBEDDER_MODEL")
+        .or_else(|_| std::env::var("MEMPALACE_EMBEDDING_MODEL"))
+    {
+        if !value.trim().is_empty() {
+            return Ok(value.trim().to_string());
+        }
+    }
+    Ok(crate::config::MempalaceConfig::default().fastembed_model_name())
+}
+
+fn configured_embedding_dimensions() -> usize {
+    std::env::var("MEMPALACE_EMBEDDING_DIMENSIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| crate::config::MempalaceConfig::default().embedding_dimensions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_aliases_and_fastembed_names() {
+        let (model, dims) = parse_fastembed_model("minilm").unwrap();
+        assert!(matches!(model, EmbeddingModel::AllMiniLML6V2));
+        assert_eq!(dims, 384);
+
+        let (model, dims) = parse_fastembed_model("AllMiniLML6V2").unwrap();
+        assert!(matches!(model, EmbeddingModel::AllMiniLML6V2));
+        assert_eq!(dims, 384);
+
+        let (model, dims) = parse_fastembed_model("embeddinggemma").unwrap();
+        assert!(matches!(model, EmbeddingModel::EmbeddingGemma300M));
+        assert_eq!(dims, 768);
+    }
+
+    #[test]
+    fn parse_rejects_http_provider_and_unknown_names_clearly() {
+        let err = parse_fastembed_model("openai-compat").unwrap_err();
+        assert!(err.to_string().contains("HTTP embedding provider"));
+        let err = parse_fastembed_model("minilm-l6").unwrap_err();
+        assert!(err.to_string().contains("Unknown embedding model"));
     }
 }

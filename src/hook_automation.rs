@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +36,8 @@ pub struct DiaryCheckpointPayload {
     pub exchange_count: usize,
     pub ack_ts: String,
     pub ingest_transcript: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -918,6 +921,54 @@ fn spawn_detached_mine(config: &MempalaceConfig, key: &str, args: &[String]) -> 
     }
 }
 
+fn daemon_mine_submitted(
+    source: &str,
+    mode: &str,
+    wing: Option<&str>,
+    config: &MempalaceConfig,
+) -> bool {
+    if !policy_prefers_daemon(config) {
+        return false;
+    }
+    let source_key = Path::new(source)
+        .canonicalize()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|_| source.to_string());
+    let dedupe_key = if let Some(wing) = wing.filter(|value| !value.trim().is_empty()) {
+        let key_parts = serde_json::to_string(&json!([source_key, mode, wing]))
+            .unwrap_or_else(|_| "[]".to_string());
+        format!("hook:mine:v2:{key_parts}")
+    } else {
+        format!("hook:mine:{mode}:{source_key}")
+    };
+    let mut payload = json!({
+        "source": source_key,
+        "mode": mode,
+        "agent": "mempalace",
+    });
+    if let Some(wing) = wing.filter(|value| !value.trim().is_empty()) {
+        payload["wing"] = json!(wing);
+        if mode == "convos" {
+            payload["keep_wing"] = json!(true);
+        }
+    }
+
+    let Some((endpoint, token)) = live_daemon(config) else {
+        return false;
+    };
+    match submit_daemon_job(&endpoint, &token, "mine", payload, Some(dedupe_key), 0) {
+        Ok(job_id) => {
+            tracing::info!("{mode} mine submitted to daemon: job {job_id}");
+        }
+        Err(err) => {
+            // Daemon-accepted context is ambiguous after a transport failure;
+            // never fall back to a direct mine or verbatim content can double.
+            tracing::warn!("daemon {mode} mine submission failed: {err}");
+        }
+    }
+    true
+}
+
 fn spawn_transcript_mine(
     transcript_path: &str,
     wing: &str,
@@ -930,6 +981,9 @@ fn spawn_transcript_mine(
         return Ok(false);
     }
     let source = path.to_string_lossy().to_string();
+    if daemon_mine_submitted(&source, "convos", Some(wing), config) {
+        return Ok(true);
+    }
     let key = format!("mine:{}:convos:{}", path.display(), wing);
     let args = vec![
         "mine".to_string(),
@@ -948,6 +1002,9 @@ fn spawn_project_mine(config: &MempalaceConfig) -> Result<bool> {
     };
     if dir.trim().is_empty() || !Path::new(&dir).is_dir() {
         return Ok(false);
+    }
+    if daemon_mine_submitted(&dir, "projects", None, config) {
+        return Ok(true);
     }
     let key = format!("mine:{}:projects", dir);
     let args = vec![
@@ -968,6 +1025,9 @@ fn run_project_mine_sync(config: &MempalaceConfig) -> Result<bool> {
     };
     if dir.trim().is_empty() || !Path::new(&dir).is_dir() {
         return Ok(false);
+    }
+    if daemon_mine_submitted(&dir, "projects", None, config) {
+        return Ok(true);
     }
     let key = format!("mine:{}:projects", dir);
     let state_dir = hook_state_dir(config);
@@ -1018,27 +1078,208 @@ fn read_last_save(config: &MempalaceConfig, session_id: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn daemon_available(config: &MempalaceConfig) -> bool {
-    // The Rust daemon currently exposes PID-file liveness rather than an IPC
-    // job endpoint. This probe deliberately never starts it, as upstream does.
-    let normalized = config.palace_path.to_lowercase();
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
-    let key = hex::encode(hasher.finalize())[..24].to_string();
-    let pid_path = config.config_dir.join("daemon").join(key).join("pid");
-    let Ok(contents) = fs::read_to_string(pid_path) else {
+fn checkpoint_slot_in_use(config: &MempalaceConfig, session_id: &str) -> bool {
+    let key = format!("diary-checkpoint:{}", sanitize_session_id(session_id));
+    let path = pid_slot_path(&hook_state_dir(config), &key);
+    let Ok(record) = fs::read_to_string(path) else {
         return false;
     };
-    contents
-        .split_whitespace()
+    let mut parts = record.split_whitespace();
+    let pid = parts
         .next()
         .and_then(|p| p.parse::<u32>().ok())
-        .map(pid_alive)
-        .unwrap_or(false)
+        .unwrap_or(0);
+    let started = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    pid != 0 && pid_alive(pid) && !pid_slot_timed_out(started)
+}
+
+fn daemon_state_dir(config: &MempalaceConfig) -> PathBuf {
+    let raw_palace_path = config.resolved_palace_path();
+    let palace_path = std::path::absolute(&raw_palace_path).unwrap_or(raw_palace_path);
+    crate::daemon::Daemon::new(crate::daemon::DaemonConfig::new(
+        &palace_path,
+        &config.config_dir,
+    ))
+    .state_dir()
+    .to_path_buf()
+}
+
+fn daemon_endpoint_and_token(
+    config: &MempalaceConfig,
+) -> Option<(crate::daemon::DaemonEndpoint, String)> {
+    let state_dir = daemon_state_dir(config);
+    let endpoint = crate::daemon::read_daemon_endpoint(&state_dir).ok()?;
+    let token = crate::daemon::read_daemon_token(&state_dir).ok()?;
+    Some((endpoint, token))
+}
+
+fn local_http_request(
+    endpoint: &crate::daemon::DaemonEndpoint,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, String)> {
+    let addr: SocketAddr = format!("{}:{}", endpoint.host, endpoint.port)
+        .parse()
+        .context("invalid daemon endpoint address")?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let body_text = body
+        .map(serde_json::to_string)
+        .transpose()?
+        .unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {}:{}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        endpoint.host,
+        endpoint.port,
+        body_text.len(),
+        body_text
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let response = String::from_utf8_lossy(&response);
+    let mut head_lines = response.lines();
+    let status = head_lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+fn live_daemon(config: &MempalaceConfig) -> Option<(crate::daemon::DaemonEndpoint, String)> {
+    let (endpoint, token) = daemon_endpoint_and_token(config)?;
+    let (status, _) = local_http_request(
+        &endpoint,
+        "GET",
+        "/health",
+        &token,
+        None,
+        Duration::from_millis(120),
+    )
+    .ok()?;
+    (status == 200).then_some((endpoint, token))
+}
+
+fn daemon_available(config: &MempalaceConfig) -> bool {
+    // Probe the authenticated localhost HTTP queue. This deliberately never
+    // starts the daemon, matching upstream's hook-time routing rule.
+    live_daemon(config).is_some()
+}
+
+fn submit_daemon_job(
+    endpoint: &crate::daemon::DaemonEndpoint,
+    token: &str,
+    kind: &str,
+    payload: Value,
+    dedupe_key: Option<String>,
+    priority: i64,
+) -> Result<String> {
+    let request = json!({
+        "kind": kind,
+        "payload": payload,
+        "dedupe_key": dedupe_key,
+        "priority": priority,
+    });
+    let (status, body) = local_http_request(
+        endpoint,
+        "POST",
+        "/jobs",
+        token,
+        Some(&request),
+        Duration::from_millis(180),
+    )?;
+    let parsed: Value = serde_json::from_str(&body)
+        .with_context(|| format!("daemon returned HTTP {status} with a non-JSON job response"))?;
+    if !(200..300).contains(&status) {
+        let message = parsed["error"].as_str().unwrap_or("job rejected");
+        return Err(anyhow!("daemon returned HTTP {status}: {message}"));
+    }
+    parsed["job"]["id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("daemon job response omitted job.id"))
+}
+
+fn submit_daemon_checkpoint(
+    payload: &DiaryCheckpointPayload,
+    config: &MempalaceConfig,
+) -> Result<String> {
+    let Some((endpoint, token)) = live_daemon(config) else {
+        return Err(anyhow!("daemon unavailable"));
+    };
+    let dedupe_key = format!(
+        "hook:diary:v1:{}",
+        digest_key(&format!("{}:{}", payload.session_id, payload.entry))
+    );
+    submit_daemon_job(
+        &endpoint,
+        &token,
+        "diary_write",
+        json!({
+            "agent_name": payload.agent_name,
+            "entry": payload.entry,
+            "topic": payload.topic,
+            "wing": payload.wing,
+        }),
+        Some(dedupe_key),
+        10,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointDispatch {
+    Queued,
+    InFlight,
+    SubmitFailed,
+}
+
+fn dispatch_checkpoint_payload(
+    mut payload: DiaryCheckpointPayload,
+    config: &MempalaceConfig,
+) -> Result<CheckpointDispatch> {
+    if policy_prefers_daemon(config) {
+        if checkpoint_slot_in_use(config, &payload.session_id) {
+            return Ok(CheckpointDispatch::InFlight);
+        }
+        match submit_daemon_checkpoint(&payload, config) {
+            Ok(job_id) => {
+                payload.daemon_job_id = Some(job_id);
+            }
+            Err(err) => {
+                // After a live-daemon routing decision an ambiguous submit failure
+                // must not fall back to a direct write: the daemon may already
+                // have accepted the job, and retrying inline would duplicate it.
+                tracing::warn!("daemon diary checkpoint submission failed: {err}");
+                return Ok(CheckpointDispatch::SubmitFailed);
+            }
+        }
+    }
+
+    match queue_diary_checkpoint(&payload, config, true)? {
+        CheckpointQueueStatus::Queued { .. } => Ok(CheckpointDispatch::Queued),
+        CheckpointQueueStatus::InFlight => Ok(CheckpointDispatch::InFlight),
+    }
 }
 
 fn routing_blocked_output(config: &MempalaceConfig) -> Option<Value> {
-    let decision = choose_write_route(config.write_routing_policy, daemon_available(config), false);
+    let daemon_available = if config.write_routing_policy == WriteRoutingPolicy::Direct {
+        false
+    } else {
+        daemon_available(config)
+    };
+    let decision = choose_write_route(config.write_routing_policy, daemon_available, false);
     if decision.target != WriteRoutingTarget::Blocked {
         return None;
     }
@@ -1051,57 +1292,18 @@ fn routing_blocked_output(config: &MempalaceConfig) -> Option<Value> {
 }
 
 fn policy_prefers_daemon(config: &MempalaceConfig) -> bool {
-    config.write_routing_policy != WriteRoutingPolicy::Direct && daemon_available(config)
-}
-
-fn spool_daemon_checkpoint(
-    payload: &DiaryCheckpointPayload,
-    config: &MempalaceConfig,
-) -> Result<()> {
-    // Compatibility shim while the Rust daemon grows upstream's job IPC: a
-    // durable spool records exactly one accepted diary_write job. The hook
-    // never falls back after acceptance, avoiding double writes.
-    let normalized = config.palace_path.to_lowercase();
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
-    let key = hex::encode(hasher.finalize())[..24].to_string();
-    let dir = config.config_dir.join("daemon").join(key).join("jobs");
-    fs::create_dir_all(&dir)?;
-    let id = format!(
-        "diary_write_{}_{}.json",
-        now_unix(),
-        digest_key(&format!("{}:{}", payload.session_id, payload.entry))
-    );
-    let path = dir.join(id);
-    let job = json!({
-        "kind": "diary_write",
-        "dedupe_key": format!("hook:diary:{}:{}", payload.session_id, payload.exchange_count),
-        "payload": payload,
-    });
-    fs::write(path, serde_json::to_vec_pretty(&job)?)?;
-    Ok(())
+    if config.write_routing_policy == WriteRoutingPolicy::Direct {
+        return false;
+    }
+    daemon_available(config)
 }
 
 fn auto_save_enabled(config: &MempalaceConfig) -> bool {
-    if let Ok(value) = std::env::var("MEMPALACE_HOOKS_AUTO_SAVE") {
-        let normalized = value.trim().to_lowercase();
-        if matches!(normalized.as_str(), "1" | "true" | "yes" | "on") {
-            return true;
-        }
-        if matches!(normalized.as_str(), "0" | "false" | "no" | "off") {
-            return false;
-        }
-    }
-    fs::read_to_string(config.config_dir.join("config.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|config_json| {
-            config_json
-                .get("hooks")
-                .and_then(|hooks| hooks.get("auto_save"))
-                .and_then(Value::as_bool)
-        })
-        .unwrap_or(true)
+    config.hooks_auto_save
+}
+
+fn palace_or_config_exists(config: &MempalaceConfig) -> bool {
+    config.palace_dir().is_dir() || config.config_dir.is_dir()
 }
 
 fn diary_agent_for_harness(harness: &str) -> String {
@@ -1126,6 +1328,10 @@ pub fn handle_hook_input(
     data: &Value,
     config: &MempalaceConfig,
 ) -> Result<Value> {
+    if !palace_or_config_exists(config) {
+        return Ok(json!({}));
+    }
+    let harness = crate::hooks_cli::normalize_harness(harness)?;
     match hook_name {
         "stop" => handle_stop(harness, data, config),
         "precompact" => handle_precompact(harness, data, config),
@@ -1135,29 +1341,13 @@ pub fn handle_hook_input(
     }
 }
 
-fn parsed_ids(data: &Value) -> (String, bool, String) {
-    let session_id = data
-        .get("session_id")
-        .or_else(|| data.get("sessionId"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-    let stop_active = data
-        .get("stop_hook_active")
-        .or_else(|| data.get("stopHookActive"))
-        .map(|v| match v {
-            Value::Bool(b) => *b,
-            Value::String(s) => matches!(s.as_str(), "1" | "true" | "yes"),
-            _ => false,
-        })
-        .unwrap_or(false);
-    let transcript_path = data
-        .get("transcript_path")
-        .or_else(|| data.get("transcriptPath"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    (session_id, stop_active, transcript_path)
+fn parsed_ids(data: &Value, harness: &str) -> Result<(String, bool, String)> {
+    let input = crate::hooks_cli::parse_harness_input(data, harness)?;
+    Ok((
+        input.session_id,
+        input.stop_hook_active,
+        input.transcript_path,
+    ))
 }
 
 fn handle_stop(harness: &str, data: &Value, config: &MempalaceConfig) -> Result<Value> {
@@ -1167,7 +1357,7 @@ fn handle_stop(harness: &str, data: &Value, config: &MempalaceConfig) -> Result<
     if let Some(blocked) = routing_blocked_output(config) {
         return Ok(blocked);
     }
-    let (session_id, stop_active, transcript_path) = parsed_ids(data);
+    let (session_id, stop_active, transcript_path) = parsed_ids(data, harness)?;
     let (silent, _toast) = hook_settings(config);
     if stop_active && !silent {
         return Ok(json!({}));
@@ -1210,31 +1400,26 @@ fn handle_stop(harness: &str, data: &Value, config: &MempalaceConfig) -> Result<
         exchange_count,
         ack_ts: chrono::Utc::now().to_rfc3339(),
         ingest_transcript: transcript_path,
+        daemon_job_id: None,
     };
 
-    if policy_prefers_daemon(config) {
-        spool_daemon_checkpoint(&payload, config)?;
-        return Ok(json!({
-            "systemMessage": format!("✦ checkpoint queued — {} messages being woven into the palace", payload.messages_folded)
-        }));
-    }
-
-    match queue_diary_checkpoint(&payload, config, true)? {
-        CheckpointQueueStatus::Queued { .. } => Ok(json!({
-            "systemMessage": format!("✦ checkpoint queued — {} messages being woven into the palace", payload.messages_folded)
+    let messages_folded = payload.messages_folded;
+    match dispatch_checkpoint_payload(payload, config)? {
+        CheckpointDispatch::Queued => Ok(json!({
+            "systemMessage": format!("✦ checkpoint queued — {} messages being woven into the palace", messages_folded)
         })),
-        CheckpointQueueStatus::InFlight => Ok(json!({})),
+        CheckpointDispatch::InFlight | CheckpointDispatch::SubmitFailed => Ok(json!({})),
     }
 }
 
-fn handle_precompact(_harness: &str, data: &Value, config: &MempalaceConfig) -> Result<Value> {
+fn handle_precompact(harness: &str, data: &Value, config: &MempalaceConfig) -> Result<Value> {
     if !auto_save_enabled(config) {
         return Ok(json!({}));
     }
     if let Some(blocked) = routing_blocked_output(config) {
         return Ok(blocked);
     }
-    let (_session_id, _active, transcript_path) = parsed_ids(data);
+    let (_session_id, _active, transcript_path) = parsed_ids(data, harness)?;
     if !transcript_path.is_empty() {
         let wing = project_wing(&transcript_path);
         let _ = spawn_transcript_mine(&transcript_path, &wing, config);
@@ -1250,7 +1435,7 @@ fn handle_session_end(harness: &str, data: &Value, config: &MempalaceConfig) -> 
     if let Some(blocked) = routing_blocked_output(config) {
         return Ok(blocked);
     }
-    let (session_id, _active, transcript_path) = parsed_ids(data);
+    let (session_id, _active, transcript_path) = parsed_ids(data, harness)?;
     let messages = extract_recent_messages(&transcript_path, RECENT_MESSAGE_COUNT);
     if !messages.is_empty() {
         let payload = DiaryCheckpointPayload {
@@ -1263,8 +1448,9 @@ fn handle_session_end(harness: &str, data: &Value, config: &MempalaceConfig) -> 
             exchange_count: count_human_messages_with_config(&transcript_path, config),
             ack_ts: chrono::Utc::now().to_rfc3339(),
             ingest_transcript: transcript_path.clone(),
+            daemon_job_id: None,
         };
-        let _ = queue_diary_checkpoint(&payload, config, true)?;
+        let _ = dispatch_checkpoint_payload(payload, config)?;
     } else {
         if !transcript_path.is_empty() {
             let wing = project_wing(&transcript_path);
@@ -1278,12 +1464,7 @@ fn handle_session_end(harness: &str, data: &Value, config: &MempalaceConfig) -> 
 }
 
 fn storage_for_mining(config: &MempalaceConfig) -> Result<crate::storage::Storage> {
-    let path = Path::new(&config.palace_path);
-    let storage_path = if path.is_dir() {
-        path.join("palace.db")
-    } else {
-        PathBuf::from(&config.palace_path)
-    };
+    let storage_path = config.palace_db_path();
     if let Some(parent) = storage_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1301,6 +1482,10 @@ async fn ingest_transcript(
         return Ok(());
     };
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) < 100 {
+        return Ok(());
+    }
+    let source = path.to_string_lossy().to_string();
+    if daemon_mine_submitted(&source, "convos", Some(wing), config) {
         return Ok(());
     }
     let key = format!("mine:{}:convos:{}", path.display(), wing);
@@ -1332,6 +1517,9 @@ async fn auto_ingest_project(config: &MempalaceConfig) -> Result<()> {
     if dir.trim().is_empty() || !Path::new(&dir).is_dir() {
         return Ok(());
     }
+    if daemon_mine_submitted(&dir, "projects", None, config) {
+        return Ok(());
+    }
     let key = format!("mine:{}:projects", dir);
     let state_dir = hook_state_dir(config);
     let Some(slot) = claim_pid_slot(&state_dir, &key)? else {
@@ -1346,6 +1534,43 @@ async fn mine_project_target(dir: &str, config: &MempalaceConfig) -> Result<()> 
     let _lock = acquire_palace_lock(config)?;
     let storage = storage_for_mining(config)?;
     crate::miner::mine_project(dir, &storage, config, crate::miner::MineOptions::default()).await
+}
+
+async fn daemon_checkpoint_succeeded(job_id: &str, config: &MempalaceConfig) -> Result<bool> {
+    let Some((endpoint, token)) = daemon_endpoint_and_token(config) else {
+        return Err(anyhow!(
+            "daemon endpoint unavailable while waiting for checkpoint"
+        ));
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let url = format!("http://{}:{}/jobs/{}", endpoint.host, endpoint.port, job_id);
+    for _ in 0..240 {
+        let response = client.get(&url).bearer_auth(&token).send().await;
+        let Ok(response) = response else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        };
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let body: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        let job = &body["job"];
+        match job["state"].as_str().unwrap_or_default() {
+            "succeeded" => {
+                return Ok(job["result"]["success"].as_bool().unwrap_or(false));
+            }
+            "failed" | "cancelled" => return Ok(false),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(false)
 }
 
 /// Detached worker entry. It files the compressed checkpoint first, updates
@@ -1363,21 +1588,33 @@ pub async fn process_diary_checkpoint_file(
     );
     let slot_path = pid_slot_path(&hook_state_dir(config), &slot_key);
 
-    let write_result = async {
-        let _lock = acquire_palace_lock(config)?;
-        crate::diary::write_palace_diary(
-            config,
-            &payload.agent_name,
-            &payload.entry,
-            &payload.topic,
-            Some(&payload.wing),
-        )
-    }
-    .await;
-
     let mut filed = false;
-    if let Ok(write) = write_result {
-        filed = true;
+    if let Some(job_id) = payload.daemon_job_id.as_deref() {
+        filed = daemon_checkpoint_succeeded(job_id, config)
+            .await
+            .unwrap_or(false);
+        if filed {
+            tracing::info!("daemon diary checkpoint saved: job {job_id}");
+        }
+    } else {
+        let write_result = async {
+            let _lock = acquire_palace_lock(config)?;
+            crate::diary::write_palace_diary(
+                config,
+                &payload.agent_name,
+                &payload.entry,
+                &payload.topic,
+                Some(&payload.wing),
+            )
+        }
+        .await;
+        if let Ok(write) = write_result {
+            filed = true;
+            tracing::info!("diary checkpoint saved: {}", write.entry_id);
+        }
+    }
+
+    if filed {
         let state_dir = hook_state_dir(config);
         let _ = fs::create_dir_all(&state_dir);
         let _ = fs::write(
@@ -1388,7 +1625,6 @@ pub async fn process_diary_checkpoint_file(
             last_save_path(config, &payload.session_id),
             payload.exchange_count.to_string(),
         );
-        tracing::info!("diary checkpoint saved: {}", write.entry_id);
     }
 
     let _ = fs::remove_file(payload_path);

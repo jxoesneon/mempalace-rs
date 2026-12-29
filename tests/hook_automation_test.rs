@@ -1,9 +1,13 @@
 use mempalace_rs::config::MempalaceConfig;
+use mempalace_rs::daemon::{start_http_queue, Daemon, DaemonConfig, DaemonHttpConfig};
 use mempalace_rs::hook_automation;
 use mempalace_rs::searcher::Searcher;
+use mempalace_rs::write_routing::WriteRoutingPolicy;
 use serde_json::json;
 use std::fs;
 use std::time::Duration;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn test_config(root: &std::path::Path) -> MempalaceConfig {
     let mut config = MempalaceConfig::new(Some(root.join("config")));
@@ -24,6 +28,7 @@ fn write_transcript(path: &std::path::Path, cwd: &std::path::Path) {
 
 #[tokio::test]
 async fn stop_hook_defers_checkpoint_dedupes_and_files_searchable_diary() {
+    let _env_guard = ENV_LOCK.lock().await;
     std::env::set_var("MEMPALACE_HOOK_NO_SPAWN", "1");
     std::env::remove_var("MEMPAL_DIR");
 
@@ -164,6 +169,129 @@ async fn stop_hook_defers_checkpoint_dedupes_and_files_searchable_diary() {
     );
 
     std::env::remove_var("MEMPALACE_HOOK_NO_SPAWN");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefer_daemon_submits_checkpoint_job_and_dedupes_inflight_hook() {
+    let _env_guard = ENV_LOCK.lock().await;
+    std::env::set_var("MEMPALACE_HOOK_NO_SPAWN", "1");
+    std::env::remove_var("MEMPAL_DIR");
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("daemon_project");
+    fs::create_dir_all(&project).unwrap();
+    let mut config = test_config(temp.path());
+    config.write_routing_policy = WriteRoutingPolicy::Prefer;
+    fs::create_dir_all(&config.config_dir).unwrap();
+    let transcript = temp.path().join("daemon-session.jsonl");
+    write_transcript(&transcript, &project);
+
+    let palace_path = std::path::absolute(config.resolved_palace_path()).unwrap();
+    let state_dir = Daemon::new(DaemonConfig::new(&palace_path, &config.config_dir))
+        .state_dir()
+        .to_path_buf();
+    let handle = start_http_queue(DaemonHttpConfig {
+        palace_path,
+        state_dir,
+        port: 0,
+        config_dir: Some(config.config_dir.clone()),
+    })
+    .await
+    .unwrap();
+
+    let payload = json!({
+        "session_id": "daemon-session",
+        "transcript_path": transcript.to_string_lossy(),
+        "stop_hook_active": false
+    });
+    let (output, elapsed) =
+        hook_automation::timed_handle_hook_input("stop", "claude-code", &payload, &config).unwrap();
+    assert!(elapsed < Duration::from_millis(500));
+    println!("daemon-routed stop hook fast-path timing: {elapsed:?}");
+    assert!(output["systemMessage"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("checkpoint queued"));
+
+    let checkpoint_path =
+        hook_automation::hook_state_dir(&config).join("diary_checkpoint_daemon-session.json");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
+    let job_id = checkpoint["daemon_job_id"]
+        .as_str()
+        .expect("daemon-routed checkpoint did not record its job id")
+        .to_string();
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", handle.addr);
+    let job_response = client
+        .get(format!("{base}/jobs/{job_id}?include_payload=true"))
+        .bearer_auth(&handle.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(job_response.status(), reqwest::StatusCode::OK);
+    let job: serde_json::Value = job_response.json().await.unwrap();
+    assert_eq!(job["job"]["kind"], "diary_write");
+    assert_eq!(job["job"]["payload"]["agent_name"], "claude");
+    assert_eq!(job["job"]["payload"]["topic"], "checkpoint");
+    assert_eq!(job["job"]["payload"]["wing"], "daemon_project");
+    assert!(job["job"]["payload"]["entry"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("CHECKPOINT:"));
+
+    let (repeat, repeat_elapsed) =
+        hook_automation::timed_handle_hook_input("stop", "claude-code", &payload, &config).unwrap();
+    assert!(repeat_elapsed < Duration::from_millis(500));
+    assert_eq!(repeat, json!({}));
+    let jobs_response = client
+        .get(format!("{base}/jobs?limit=20&include_payload=true"))
+        .bearer_auth(&handle.token)
+        .send()
+        .await
+        .unwrap();
+    let jobs: serde_json::Value = jobs_response.json().await.unwrap();
+    let diary_jobs = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|job| job["kind"] == "diary_write")
+        .count();
+    assert_eq!(
+        diary_jobs, 1,
+        "in-flight hook checkpoint duplicated its daemon job"
+    );
+
+    handle.shutdown().await;
+    std::env::remove_var("MEMPALACE_HOOK_NO_SPAWN");
+}
+
+#[test]
+fn hooks_noop_without_touching_disk_when_palace_and_config_are_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("uninitialized_project");
+    fs::create_dir_all(&project).unwrap();
+    let missing_config_root = temp.path().join("missing-config");
+    let mut config = MempalaceConfig::new(Some(missing_config_root.clone()));
+    config.palace_path = temp
+        .path()
+        .join("missing-palace")
+        .to_string_lossy()
+        .to_string();
+    let transcript = temp.path().join("uninitialized.jsonl");
+    write_transcript(&transcript, &project);
+    let payload = json!({
+        "session_id": "uninitialized-session",
+        "transcript_path": transcript.to_string_lossy(),
+        "stop_hook_active": false
+    });
+
+    let output =
+        hook_automation::handle_hook_input("stop", "claude-code", &payload, &config).unwrap();
+
+    assert_eq!(output, json!({}));
+    assert!(!missing_config_root.exists());
 }
 
 #[test]

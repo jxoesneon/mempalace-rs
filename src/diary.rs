@@ -3,7 +3,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DiaryEntry {
@@ -23,7 +23,13 @@ pub struct Diary {
 
 impl Diary {
     pub fn new<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        let conn = Connection::open(db_path)?;
+        let path = db_path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
         let diary = Diary { conn };
         diary.init_db()?;
         Ok(diary)
@@ -149,23 +155,33 @@ impl Diary {
     }
 }
 
-pub fn get_diary_path() -> String {
-    let home = crate::config::home_dir();
-    let path = std::path::PathBuf::from(&home)
-        .join(".mempalace")
-        .join("diary.db");
-
-    // Ensure the parent directory exists
+/// Resolves the compatibility diary SQLite path from `config` and ensures its parent exists.
+pub fn get_diary_path_for_config(config: &crate::config::MempalaceConfig) -> PathBuf {
+    let path = config.diary_db_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
     }
-
-    path.to_string_lossy().to_string()
+    path
 }
 
-pub fn write_diary(agent: &str, content: &str) -> Result<()> {
-    let config = crate::config::MempalaceConfig::default();
-    let write = write_palace_diary(&config, agent, content, "general", None)?;
+fn ensure_legacy_schema(config: &crate::config::MempalaceConfig) -> Result<()> {
+    let path = get_diary_path_for_config(config);
+    let _ = Diary::new(path)?;
+    Ok(())
+}
+
+/// Writes through the compatibility API. The searchable palace is primary; an
+/// empty legacy SQLite schema is retained at the documented path so older
+/// operators and path tests can still find their backup container.
+pub fn write_diary_for_config(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    content: &str,
+) -> Result<()> {
+    ensure_legacy_schema(config)?;
+    let write = write_palace_diary(config, agent, content, "general", None)?;
     tracing::info!(
         "✓ Diary entry {} written for agent {} in wing {}",
         write.entry_id,
@@ -175,9 +191,31 @@ pub fn write_diary(agent: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reads through the compatibility API from searchable palace drawers.
+pub fn read_diary_for_config(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    last_n: usize,
+) -> Result<Vec<DiaryEntry>> {
+    read_palace_diary(config, agent, last_n, None)
+}
+
+/// Resolves the diary database path using `MempalaceConfig::default()`.
+pub fn get_diary_path() -> String {
+    let config = crate::config::MempalaceConfig::default();
+    get_diary_path_for_config(&config)
+        .to_string_lossy()
+        .to_string()
+}
+
+pub fn write_diary(agent: &str, content: &str) -> Result<()> {
+    let config = crate::config::MempalaceConfig::default();
+    write_diary_for_config(&config, agent, content)
+}
+
 pub fn read_diary(agent: &str, last_n: usize) -> Result<Vec<DiaryEntry>> {
     let config = crate::config::MempalaceConfig::default();
-    read_palace_diary(&config, agent, last_n, None)
+    read_diary_for_config(&config, agent, last_n)
 }
 
 /// Result returned for a diary entry filed into the searchable palace.
@@ -327,7 +365,8 @@ fn parse_diary_source(source: &str) -> Option<(String, String, String, usize, St
 }
 
 fn wing_for(agent: &str, wing: Option<&str>) -> String {
-    wing.map(norm_wing)
+    wing.filter(|value| !value.trim().is_empty())
+        .map(norm_wing)
         .unwrap_or_else(|| format!("wing_{}", norm_wing(agent).replace('-', "_")))
 }
 
@@ -335,10 +374,7 @@ fn open_vectors(
     config: &crate::config::MempalaceConfig,
 ) -> Result<crate::vector_storage::VectorStorage> {
     std::fs::create_dir_all(&config.config_dir)?;
-    crate::vector_storage::VectorStorage::new(
-        config.config_dir.join("vectors.db"),
-        config.config_dir.join("vectors.usearch"),
-    )
+    crate::vector_storage::VectorStorage::new(config.vectors_db_path(), config.vectors_index_path())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -382,7 +418,7 @@ fn write_chunks(
         sources,
         vec![None; count],
     )?;
-    vs.save_index(config.config_dir.join("vectors.usearch"))?;
+    vs.save_index(config.vectors_index_path())?;
     Ok(PalaceDiaryWrite {
         entry_id,
         agent,
@@ -405,6 +441,9 @@ pub fn write_palace_diary(
     wing: Option<&str>,
 ) -> Result<PalaceDiaryWrite> {
     let _ = migrate_legacy_diary(config)?;
+    // Keep the legacy SQLite container present as a compatibility/backup path,
+    // while the searchable palace rows written below remain the primary store.
+    ensure_legacy_schema(config)?;
     let mut vs = open_vectors(config)?;
     write_chunks(&mut vs, config, agent, content, topic, wing, None, None)
 }
@@ -428,47 +467,68 @@ fn source_exists(db_path: &Path, source: &str) -> bool {
 /// make migration idempotent; `diary_palace_migration.json` is an operator
 /// diagnostic rather than the correctness mechanism.
 pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<usize> {
-    let db_path = config.config_dir.join("diary.db");
-    if !db_path.exists() {
-        return Ok(0);
+    // Current main stores the compatibility container beside the palace, while
+    // pre-parity Rust builds always used `<config_dir>/diary.db`. Scan both so
+    // explicit custom palace paths do not strand their old diary. The primary
+    // path keeps the documented stable `legacy_sqlite_<id>` identity; the
+    // secondary legacy-location path receives a distinct prefix to avoid
+    // collisions when both databases exist.
+    let primary = config.diary_db_path();
+    let legacy_config_path = config.config_dir.join("diary.db");
+    let mut candidates = vec![(primary.clone(), "legacy_sqlite".to_string())];
+    if legacy_config_path != primary {
+        candidates.push((legacy_config_path, "legacy_sqlite_config".to_string()));
     }
-    let conn = Connection::open(&db_path)?;
-    let mut stmt =
-        conn.prepare("SELECT id, agent, content, timestamp FROM diary_entries ORDER BY id ASC")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut entries = Vec::new();
-    for row in rows {
-        entries.push(row?);
-    }
-    drop(stmt);
-    drop(conn);
 
-    let vectors_db = config.config_dir.join("vectors.db");
-    let pending: Vec<_> = entries
-        .into_iter()
-        .filter(|(id, agent, _, timestamp)| {
-            let agent = norm_agent(agent);
-            let entry_id = format!("legacy_sqlite_{id}");
-            !source_exists(
-                &vectors_db,
-                &diary_source(&agent, "general", &entry_id, 0, timestamp),
-            )
-        })
-        .collect();
+    let vectors_db = config.vectors_db_path();
+    let mut pending = Vec::new();
+    for (db_path, prefix) in candidates {
+        if !db_path.exists() {
+            continue;
+        }
+        let conn = Connection::open(&db_path)?;
+        let mut stmt = conn
+            .prepare("SELECT id, agent, content, timestamp FROM diary_entries ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        drop(stmt);
+        drop(conn);
+
+        pending.extend(
+            entries
+                .into_iter()
+                .filter_map(|(id, agent, content, timestamp)| {
+                    let normalized_agent = norm_agent(&agent);
+                    let entry_id = format!("{prefix}_{id}");
+                    if source_exists(
+                        &vectors_db,
+                        &diary_source(&normalized_agent, "general", &entry_id, 0, &timestamp),
+                    ) {
+                        None
+                    } else {
+                        Some((normalized_agent, content, timestamp, entry_id))
+                    }
+                }),
+        );
+    }
+
     if pending.is_empty() {
         return Ok(0);
     }
 
     let mut vs = open_vectors(config)?;
     let mut imported = 0;
-    for (id, agent, content, timestamp) in pending {
+    for (agent, content, timestamp, entry_id) in pending {
         write_chunks(
             &mut vs,
             config,
@@ -476,7 +536,7 @@ pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<u
             &content,
             "general",
             None,
-            Some(format!("legacy_sqlite_{id}")),
+            Some(entry_id),
             Some(timestamp),
         )?;
         imported += 1;
@@ -501,7 +561,7 @@ pub fn read_palace_diary(
     wing: Option<&str>,
 ) -> Result<Vec<DiaryEntry>> {
     let _ = migrate_legacy_diary(config)?;
-    let db_path = config.config_dir.join("vectors.db");
+    let db_path = config.vectors_db_path();
     if !db_path.exists() {
         return Ok(Vec::new());
     }
@@ -532,7 +592,11 @@ pub fn read_palace_diary(
     let mut groups = std::collections::HashMap::<String, Group>::new();
     for row in rows {
         let (id, text, row_wing, source) = row?;
-        if wing.map(|w| row_wing != norm_wing(w)).unwrap_or(false) {
+        if wing
+            .filter(|value| !value.trim().is_empty())
+            .map(|w| row_wing != norm_wing(w))
+            .unwrap_or(false)
+        {
             continue;
         }
         let Some((source_agent, topic, entry_id, chunk_idx, timestamp)) =

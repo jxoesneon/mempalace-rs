@@ -13,6 +13,66 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+/// Built-in instruction names supported by `mempalace instructions <name>`.
+pub const BUILTIN_INSTRUCTION_NAMES: &[&str] =
+    &["init", "search", "mine", "help", "status", "audit"];
+
+/// Return the built-in system instruction text for a known upstream subcommand.
+pub fn builtin_instruction(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "init" => Some(
+            "INIT:\n\
+             You are an AI with a structured memory palace. Run `mempalace init <DIR> --yes` \
+             to detect rooms and entities locally, optionally with `--auto-mine` to ingest the project. \
+             Use `mempalace_add_drawer` to store critical facts across sessions.",
+        ),
+        "search" => Some(
+            "SEARCH:\n\
+             Use `mempalace search <QUERY>` (or MCP `mempalace_search`) to query the palace. \
+             Filter with `--wing` and `--room` and rely on concrete keywords and identifiers when possible.",
+        ),
+        "mine" => Some(
+            "MINE:\n\
+             Ingest codebases and docs with `mempalace mine <DIR> --mode projects` \
+             or chat exports with `mempalace mine <DIR> --mode convos`. \
+             Use `--dry-run` to preview before writing.",
+        ),
+        "help" => Some(
+            "HELP:\n\
+             Core commands: init, mine, search, wake-up, status, export, sync, backup, \
+             repair, repair-status, integrity-check, hallways, instructions, compress, prune, split.",
+        ),
+        "status" => Some(
+            "STATUS:\n\
+             Run `mempalace status` (or MCP `mempalace_status`) to inspect drawer counts, wings, and rooms. \
+             Run `mempalace repair-status` and `mempalace integrity-check` for read-only health verification.",
+        ),
+        "audit" => Some(
+            "AUDIT:\n\
+             Review palace health with `mempalace repair-status` (SQLite vs HNSW counts), \
+             `mempalace integrity-check` (SQLite quick_check), and `mempalace sync --dry-run` \
+             to inspect drawers pointing to missing or gitignored files.",
+        ),
+        _ => None,
+    }
+}
+
+/// Format the combined summary of all built-in instruction sections.
+pub fn builtin_summary() -> String {
+    let mut lines = vec![
+        "System Prompts for AI Agents".to_string(),
+        "============================".to_string(),
+        String::new(),
+    ];
+    for name in BUILTIN_INSTRUCTION_NAMES {
+        if let Some(text) = builtin_instruction(name) {
+            lines.push(text.to_string());
+            lines.push(String::new());
+        }
+    }
+    lines.join("\n").trim_end().to_string()
+}
+
 /// A single named instruction template.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Instruction {
@@ -176,6 +236,59 @@ impl InstructionsCli {
             Ok(None)
         }
     }
+
+    /// Resolve an instruction by checking user-saved templates first, then built-ins.
+    pub fn resolve(&self, name: &str) -> Result<Option<String>> {
+        if let Some(content) = self.render(name)? {
+            return Ok(Some(content));
+        }
+        Ok(builtin_instruction(name).map(ToString::to_string))
+    }
+
+    /// Search saved instruction templates (name, description, tags, content) case-insensitively.
+    pub fn search(&self, query: &str) -> Result<Vec<Instruction>> {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut names = self.list()?;
+        names.sort();
+        let mut matches = Vec::new();
+        for name in names {
+            let inst = self.load(&name)?;
+            if needle.is_empty()
+                || inst.name.to_ascii_lowercase().contains(&needle)
+                || inst.content.to_ascii_lowercase().contains(&needle)
+                || inst
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+                || inst.tags.as_ref().is_some_and(|tags| {
+                    tags.iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&needle))
+                })
+            {
+                matches.push(inst);
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Search built-in instructions case-insensitively.
+    pub fn search_builtins(query: &str) -> Vec<(&'static str, &'static str)> {
+        let needle = query.trim().to_ascii_lowercase();
+        BUILTIN_INSTRUCTION_NAMES
+            .iter()
+            .filter_map(|&name| {
+                let text = builtin_instruction(name)?;
+                if needle.is_empty()
+                    || name.contains(&needle)
+                    || text.to_ascii_lowercase().contains(&needle)
+                {
+                    Some((name, text))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -252,5 +365,42 @@ mod tests {
         let loaded = cli.load("raw").unwrap();
         assert_eq!(loaded.content, "raw content");
         assert_eq!(loaded.name, "raw");
+    }
+
+    #[test]
+    fn test_search_and_resolve_with_builtins() {
+        let cli = test_cli();
+        cli.save(
+            &Instruction::new("deploy", "Always run cargo test before deploying.")
+                .with_description("Release checklist")
+                .with_tags(vec!["ci".to_string(), "rust".to_string()]),
+        )
+        .unwrap();
+
+        let hits = cli.search("checklist").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "deploy");
+
+        let tag_hits = cli.search("rust").unwrap();
+        assert_eq!(tag_hits.len(), 1);
+
+        assert!(cli.resolve("init").unwrap().unwrap().contains("INIT:"));
+        assert_eq!(
+            cli.resolve("deploy").unwrap().unwrap(),
+            "Always run cargo test before deploying."
+        );
+        assert!(cli.resolve("nonexistent").unwrap().is_none());
+
+        // Override a built-in with a saved template
+        cli.save(&Instruction::new("init", "Custom init instructions"))
+            .unwrap();
+        assert_eq!(
+            cli.resolve("init").unwrap().unwrap(),
+            "Custom init instructions"
+        );
+
+        let builtin_hits = InstructionsCli::search_builtins("quick_check");
+        assert!(builtin_hits.iter().any(|(name, _)| *name == "audit"));
+        assert!(builtin_summary().contains("AUDIT:"));
     }
 }

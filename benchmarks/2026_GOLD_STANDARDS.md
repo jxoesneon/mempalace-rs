@@ -1,53 +1,39 @@
-# 2026 Gold Standard Benchmarks
+# Synthetic benchmark suites — scope and limitations
 
-MemPalace-RS adheres to the **2026 Gold Standards** for AI memory validation. We have replaced legacy benchmarks (like LoCoMo and LongMemEval) with a rigorous suite designed to prevent "benchmaxx" fraud and ensure true multi-hop reasoning and long-term persistence.
+This repository contains local synthetic regression suites named RULER, StructMemEval, BABILong, and BEAM. They are useful smoke tests for retrieval and organization logic, but the previous description of them as a replacement for LongMemEval/LoCoMo and as anti-fraud “gold standard” validation was overstated.
 
-## Core Principles
+## What these suites are
 
-- **No top_k Bypass:** All standard evaluations use `top_k <= 10`.
-- **End-to-End Integrity:** Focus on reasoning and structural accuracy, not just vector recall.
-- **Corpus Scaling:** Verified against 1M+ token haystacks.
+| Suite | Implementation reality | Appropriate use |
+| --- | --- | --- |
+| RULER | Locally generated needle/aggregation cases | Regression-test retrieval ranking and aggregation behavior |
+| StructMemEval | Locally generated hierarchical/state/ledger cases | Regression-test organizational memory behavior |
+| BABILong | Locally generated long-context reasoning cases | Regression-test scaling behavior; not an independent replication of the published benchmark |
+| BEAM | Local agentic-memory scenarios scored by `MockJudge` | Exercise data flow and output shape only; not a validated quality score |
 
-## Current Performance Baselines (Local Pure-Rust Engine)
+## What they are not
 
-| Benchmark         | Task Type                  | Score     | Metric               |
-| :---------------- | :------------------------- | :-------- | :------------------- |
-| **RULER**         | Multi-Needle / Aggregation | **1.000** | nDCG                 |
-| **BABILong**      | 1M Token Reasoning         | **1.000** | Multi-Hop Accuracy   |
-| **BEAM**          | Agentic Coherence          | **1.000** | Mean Nugget Score    |
-| **StructMemEval** | Organizational Prowess     | **1.000** | Structural Integrity |
+- They are not independent external evaluations.
+- They are not evidence of full-dataset accuracy.
+- They do not prove multi-hop reasoning quality in real user data.
+- The perfect scores previously shown in this file must not be interpreted as real-world benchmark performance.
+- BEAM results are especially weak evidence because `MockJudge` is deterministic test scaffolding rather than a real evaluator.
 
-## Benchmark Details
+## Real-dataset smoke fixture
 
-### RULER (Realistic and Universal LLM Evaluation)
+A small LongMemEval-derived fixture is now committed at `fixtures/longmemeval_s_smoke.json`. It uses real dataset instances and the real vector-storage retrieval path, with no LLM judge. It emits deterministic JSON with fixture hash, R@5, R@10, nDCG@10, and per-question ranks.
 
-Tests multi-hop variable tracking and entity aggregation. Prevents shortcuts by requiring precise retrieval from high-noise environments.
+That fixture contains only five instances. It is a CI smoke regression suite, not full LongMemEval-S. Full-dataset evaluation remains future work and should be run outside the normal PR gate with the exact dataset revision, model, indexing mode, command, and raw output published alongside the score.
 
-- **Variable Tracking:** Tracing distinct data points across context.
-- **Aggregation:** Finding and counting all occurrences of specific entities.
+## Reporting rules
 
-### BABILong
+Any benchmark table in this repository must identify:
 
-The frontier for ultra-long context. We hide bAbI reasoning "needles" within a massive PG-19 background "haystack".
+1. dataset and revision or fixture hash,
+2. instance count,
+3. retrieval/indexing mode,
+4. embedding model,
+5. whether scoring used a real judge, no judge, or `MockJudge`,
+6. commit and command used to produce the result.
 
-- **Scale:** Standard tests run at 1M tokens.
-- **Complexity:** Requires connecting disparate facts separated by millions of tokens.
-
-### BEAM (Benchmark for Evaluating Agentic Memory)
-
-Evaluates if the AI maintains a consistent persona and "narrative logic" over time.
-
-- **Nugget-based Evaluation:** Answers are scored against atomic semantic units.
-- **Follow-Up Detection:** Tests if the agent recognizes when its memory is insufficient.
-
-### StructMemEval
-
-Moves beyond flat recall to organizational capability.
-
-- **Trees:** Maintaining and traversing hierarchies.
-- **States:** Tracking evolving status of objects.
-- **Ledgers:** Mathematical consistency in transaction logs.
-
----
-
-_Results generated autonomously by CI on each release._
+Missing any of those details, a number is a development signal rather than a publishable benchmark claim.

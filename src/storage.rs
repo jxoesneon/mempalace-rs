@@ -8,10 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn open_vector_storage(config: &MempalaceConfig) -> anyhow::Result<VectorStorage> {
-    VectorStorage::new(
-        config.config_dir.join("vectors.db"),
-        config.config_dir.join("vectors.usearch"),
-    )
+    VectorStorage::open_for_config(config)
 }
 
 /// Primary storage engine for managing structured Palace data and wings.
@@ -430,7 +427,7 @@ pub struct MemoryStack {
 
 impl MemoryStack {
     pub fn new(config: MempalaceConfig) -> Self {
-        let identity_path = config.config_dir.join("identity.txt");
+        let identity_path = config.identity_path();
         Self {
             l0: Layer0::new(Some(identity_path)),
             l1: Layer1::new(config.clone(), None),
@@ -476,44 +473,9 @@ impl MemoryStack {
     pub async fn repair(&self, config: &MempalaceConfig) -> Result<()> {
         let mut vs = open_vector_storage(config)?;
 
-        println!("  Rebuilding usearch index from SQLite metadata...");
-        let mut stmt = vs.db.prepare("SELECT id, text_content FROM memories")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        let opts = usearch::IndexOptions {
-            dimensions: 384,
-            metric: usearch::MetricKind::Cos,
-            quantization: usearch::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            ..Default::default()
-        };
-        let new_index = usearch::Index::new(&opts)
-            .map_err(|e| anyhow!("usearch index creation failed: {e}"))?;
-
-        let mut count = 0;
-        for row in rows {
-            let (id, text) = row?;
-            let vector = vs.embed_single(&text)?;
-
-            let needed = new_index.size() + 1;
-            if needed > new_index.capacity() {
-                let new_cap = (needed * 2).max(64);
-                new_index
-                    .reserve(new_cap)
-                    .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-            }
-            new_index
-                .add(id as u64, &vector)
-                .map_err(|e| anyhow!("usearch add failed: {e}"))?;
-            count += 1;
-        }
-
-        vs.index = new_index;
-        vs.save_index(config.config_dir.join("vectors.usearch"))?;
+        println!("  Rebuilding vectors from SQLite metadata...");
+        let count = vs.rebuild_vectors()?;
+        vs.save_index_for_config(config)?;
 
         println!(
             "  ✓ Successfully repaired and re-indexed {} memories.",
@@ -524,47 +486,18 @@ impl MemoryStack {
 }
 
 impl Storage {
+    /// Opens the relational palace database resolved from `config`.
+    pub fn open_for_config(config: &MempalaceConfig) -> SqlResult<Self> {
+        let path = config.palace_db_path();
+        Self::new(&path.to_string_lossy())
+    }
+
     pub async fn repair(&self, config: &MempalaceConfig) -> Result<()> {
         let mut vs = open_vector_storage(config)?;
 
-        println!("  Rebuilding usearch index from SQLite metadata...");
-        let mut stmt = vs.db.prepare("SELECT id, text_content FROM memories")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        let opts = usearch::IndexOptions {
-            dimensions: 384,
-            metric: usearch::MetricKind::Cos,
-            quantization: usearch::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            ..Default::default()
-        };
-        let new_index = usearch::Index::new(&opts)
-            .map_err(|e| anyhow!("usearch index creation failed: {e}"))?;
-
-        let mut count = 0;
-        for row in rows {
-            let (id, text) = row?;
-            let vector = vs.embed_single(&text)?;
-
-            let needed = new_index.size() + 1;
-            if needed > new_index.capacity() {
-                let new_cap = (needed * 2).max(64);
-                new_index
-                    .reserve(new_cap)
-                    .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-            }
-            new_index
-                .add(id as u64, &vector)
-                .map_err(|e| anyhow!("usearch add failed: {e}"))?;
-            count += 1;
-        }
-
-        vs.index = new_index;
-        vs.save_index(config.config_dir.join("vectors.usearch"))?;
+        println!("  Rebuilding vectors from SQLite metadata...");
+        let count = vs.rebuild_vectors()?;
+        vs.save_index_for_config(config)?;
 
         println!(
             "  ✓ Successfully repaired and re-indexed {} memories.",
@@ -625,13 +558,26 @@ impl Storage {
             Err(_) => (0, std::collections::HashSet::new()),
         };
 
-        tracing::info!("🏠 Palace Status");
-        tracing::info!("Total Drawers: {}", count);
-        tracing::info!(
-            "Wings Filed:   {:?}",
-            wings.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        let count_text = count.to_string();
+        let wing_count = wings.len().to_string();
+        let wing_names = wings.iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let room_names = rooms.into_iter().collect::<Vec<_>>();
+        let palace_path = config.palace_dir().to_string_lossy().into_owned();
+
+        println!(
+            "{}",
+            crate::i18n::tf("cli.status_palace", &[("path", &palace_path)])
         );
-        tracing::info!("Rooms Found:   {:?}", rooms.into_iter().collect::<Vec<_>>());
+        println!(
+            "{}",
+            crate::i18n::tf("cli.status_drawers", &[("count", &count_text)])
+        );
+        println!(
+            "{}",
+            crate::i18n::tf("cli.status_wings", &[("count", &wing_count)])
+        );
+        println!("{}: {:?}", crate::i18n::t("terms.wing"), wing_names);
+        println!("{}: {:?}", crate::i18n::t("terms.hall"), room_names);
 
         Ok(())
     }
@@ -683,17 +629,16 @@ impl Storage {
 
             let vec = vs.embed_single(&record.text_content)?;
             let neighbors = vs
-                .index
-                .search(&vec, 10)
+                .vector_search(&vec, 10)
                 .map_err(|e| anyhow!("Search failed: {e}"))?;
 
             let mut cluster = Vec::new();
             cluster.push(record.clone());
             processed.insert(id);
 
-            for i in 0..neighbors.keys.len() {
-                let neighbor_id = neighbors.keys[i] as i64;
-                let distance = neighbors.distances[i];
+            for neighbor in neighbors {
+                let neighbor_id = neighbor.key as i64;
+                let distance = neighbor.distance;
 
                 if distance < (1.0 - threshold) && !processed.contains(&neighbor_id) {
                     if let Ok(neighbor_rec) = vs.get_memory_by_id(neighbor_id) {
@@ -1028,9 +973,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_stack_async_methods() {
+        let temp_dir = tempfile::tempdir().unwrap();
         let invalid_config = MempalaceConfig {
             collection_name: "non_existent_collection_12345".to_string(),
-            ..Default::default()
+            ..MempalaceConfig::new(Some(temp_dir.path().to_path_buf()))
         };
         let mut stack = MemoryStack::new(invalid_config);
 
@@ -1118,11 +1064,11 @@ mod tests {
 
     #[test]
     fn test_repair_invalid_config() {
-        let _temp_dir = tempfile::tempdir().unwrap();
-        let config = MempalaceConfig {
-            config_dir: PathBuf::from("/nonexistent/path"),
-            ..Default::default()
-        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blocker = temp_dir.path().join("not_a_dir");
+        fs::write(&blocker, b"file").unwrap();
+        let config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()))
+            .with_palace_path(blocker.join("palace").to_string_lossy().into_owned());
         let storage = Storage::new(":memory:").unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(storage.repair(&config));
@@ -1146,13 +1092,12 @@ mod tests {
     #[tokio::test]
     async fn test_prune_empty_and_error_cases() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()));
+        let blocker = temp_dir.path().join("not_a_dir");
+        fs::write(&blocker, b"file").unwrap();
 
-        // Use a config that forces an error in open_vector_storage (e.g., non-existent base path)
-        let invalid_config = MempalaceConfig {
-            config_dir: PathBuf::from("/non/existent/path/that/will/fail"),
-            ..config.clone()
-        };
+        // Use a file-as-parent path that reliably fails on every OS
+        let invalid_config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()))
+            .with_palace_path(blocker.join("palace").to_string_lossy().into_owned());
 
         let storage = Storage::new(":memory:").unwrap();
         let result = storage

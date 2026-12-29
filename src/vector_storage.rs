@@ -15,7 +15,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tracing::info;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
-const VECTOR_DIMS: usize = 384;
+use crate::vector_backend::{VectorBackend, VectorBackendKind, VectorHit};
+
+pub const VECTOR_DIMS: usize = 384;
+pub const DEFAULT_EMBEDDER_MODEL: &str = "AllMiniLML6V2";
 const HNSW_M: usize = 16;
 const HNSW_EF_CONSTRUCTION: usize = 128;
 pub const MAX_TOTAL_MEMORIES: u64 = 100_000;
@@ -39,6 +42,30 @@ pub struct MemoryRecord {
 pub struct TemporalRange {
     pub valid_from: Option<i64>,
     pub valid_to: Option<i64>,
+}
+
+/// Deterministic read-path filters shared by vector, lexical, and union search.
+///
+/// Epoch bounds use upstream `[since, before)` semantics against `valid_from`
+/// (the Rust engine's filed/created timestamp). `source_file` is an exact
+/// stored-path match. `max_distance` is a cosine-distance cutoff; values <= 0
+/// disable it, matching upstream.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters {
+    pub since_epoch: Option<i64>,
+    pub before_epoch: Option<i64>,
+    pub source_file: Option<String>,
+    pub max_distance: Option<f32>,
+}
+
+impl SearchFilters {
+    pub fn has_sql_filters(&self) -> bool {
+        self.since_epoch.is_some() || self.before_epoch.is_some() || self.source_file.is_some()
+    }
+
+    pub fn has_distance_cutoff(&self) -> bool {
+        self.max_distance.is_some_and(|distance| distance > 0.0)
+    }
 }
 
 fn now_unix() -> i64 {
@@ -71,28 +98,60 @@ fn build_index() -> Result<Index> {
 pub struct VectorStorage {
     pub embedder: Arc<Mutex<TextEmbedding>>,
     pub db: Connection,
+    /// Compatibility handle to the default usearch HNSW index. Alternative
+    /// backends use `backend`; this empty usearch index remains public so the
+    /// existing API surface keeps compiling.
     pub index: Index,
+    backend: Option<Box<dyn VectorBackend>>,
+    vector_backend_kind: VectorBackendKind,
+}
+
+fn env_vector_backend_kind() -> Result<VectorBackendKind> {
+    match std::env::var("MEMPALACE_VECTOR_BACKEND")
+        .ok()
+        .or_else(|| std::env::var("MEMPALACE_BACKEND").ok())
+    {
+        Some(value) => value.parse(),
+        None => Ok(VectorBackendKind::DEFAULT),
+    }
 }
 
 impl VectorStorage {
-    pub fn new(db_path: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
+    /// Opens vector storage at the unified paths and backend resolved from `config`.
+    pub fn open_for_config(config: &crate::config::MempalaceConfig) -> Result<Self> {
         let embedder = crate::embedder_factory::EmbedderFactory::get_embedder()?;
-        Self::new_with_embedder(db_path, index_path, embedder)
+        Self::new_with_embedder_and_backend(
+            config.vectors_db_path(),
+            config.vectors_index_path(),
+            embedder,
+            config.vector_backend_kind()?,
+        )
     }
 
-    pub fn new_with_embedder(
-        db_path: impl AsRef<Path>,
-        index_path: impl AsRef<Path>,
-        embedder: Arc<Mutex<TextEmbedding>>,
-    ) -> Result<Self> {
-        // 2. SQLite
-        let db = Connection::open(db_path.as_ref())
-            .with_context(|| format!("Cannot open SQLite at {:?}", db_path.as_ref()))?;
+    pub fn new(db_path: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
+        let embedder = crate::embedder_factory::EmbedderFactory::get_embedder()?;
+        Self::new_with_embedder_and_backend(
+            db_path,
+            index_path,
+            embedder,
+            env_vector_backend_kind()?,
+        )
+    }
 
+    /// Applies the SQLite schema and idempotent migrations without constructing an embedder.
+    ///
+    /// This includes the FTS5 lexical index, its synchronization triggers, and a
+    /// backfill of pre-existing memory rows. Vector search callers invoke this as
+    /// part of storage initialization; lexical search can call it directly.
+    pub fn ensure_schema(db: &Connection) -> Result<()> {
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS palace_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 text_content TEXT NOT NULL,
@@ -119,8 +178,101 @@ impl VectorStorage {
                 embedding_id INTEGER REFERENCES memories(id)
              );
              CREATE INDEX IF NOT EXISTS idx_drawers_wing_room ON drawers (wing, room);
+             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                text_content,
+                memory_id UNINDEXED,
+                drawer_id UNINDEXED
+             );
+             CREATE TRIGGER IF NOT EXISTS memories_fts_after_insert
+             AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts (rowid, text_content, memory_id, drawer_id)
+                VALUES (
+                   new.id,
+                   new.text_content,
+                   new.id,
+                   (SELECT MAX(d.id) FROM drawers d WHERE d.embedding_id = new.id)
+                );
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_fts_after_update
+             AFTER UPDATE OF text_content ON memories BEGIN
+                DELETE FROM memories_fts WHERE rowid = old.id;
+                INSERT INTO memories_fts (rowid, text_content, memory_id, drawer_id)
+                VALUES (
+                   new.id,
+                   new.text_content,
+                   new.id,
+                   (SELECT MAX(d.id) FROM drawers d WHERE d.embedding_id = new.id)
+                );
+             END;
+             CREATE TRIGGER IF NOT EXISTS memories_fts_after_delete
+             AFTER DELETE ON memories BEGIN
+                DELETE FROM memories_fts WHERE rowid = old.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS drawers_fts_after_insert
+             AFTER INSERT ON drawers WHEN new.embedding_id IS NOT NULL BEGIN
+                UPDATE memories_fts SET drawer_id = (
+                   SELECT MAX(d.id) FROM drawers d WHERE d.embedding_id = new.embedding_id
+                )
+                WHERE rowid = new.embedding_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS drawers_fts_after_update
+             AFTER UPDATE OF embedding_id ON drawers BEGIN
+                UPDATE memories_fts SET drawer_id = NULL
+                WHERE rowid = old.embedding_id AND drawer_id = old.id;
+                UPDATE memories_fts SET drawer_id = (
+                   SELECT MAX(d.id) FROM drawers d WHERE d.embedding_id = new.embedding_id
+                )
+                WHERE rowid = new.embedding_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS drawers_fts_after_delete
+             AFTER DELETE ON drawers WHEN old.embedding_id IS NOT NULL BEGIN
+                UPDATE memories_fts SET drawer_id = NULL
+                WHERE rowid = old.embedding_id AND drawer_id = old.id;
+             END;
             ",
         )?;
+
+        // Record embedder identity metadata without overwriting existing values.
+        db.execute(
+            "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
+            params![DEFAULT_EMBEDDER_MODEL],
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('dimensions', ?1)",
+            params![VECTOR_DIMS.to_string()],
+        )?;
+
+        // Validate recorded embedder metadata against the active index configuration.
+        let stored_dims: Option<String> = db
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'dimensions'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(dims_str) = stored_dims {
+            if let Ok(dims) = dims_str.parse::<usize>() {
+                if dims != VECTOR_DIMS {
+                    return Err(anyhow!(
+                        "Palace vector dimension mismatch: palace recorded {dims}, active embedder produces {VECTOR_DIMS}"
+                    ));
+                }
+            }
+        }
+        let stored_model: Option<String> = db
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(model) = stored_model {
+            if model != DEFAULT_EMBEDDER_MODEL {
+                tracing::warn!(
+                    "Palace embedder model mismatch: palace recorded '{model}', active embedder is '{DEFAULT_EMBEDDER_MODEL}'"
+                );
+            }
+        }
 
         {
             let mut check_stmt = db.prepare("PRAGMA table_info(memories)")?;
@@ -150,9 +302,80 @@ impl VectorStorage {
             }
         }
 
-        // 3. usearch HNSW index
+        Self::backfill_memories_fts(db)?;
+        Ok(())
+    }
+
+    /// Backfills and repairs the FTS5 shadow index. Safe to run repeatedly.
+    fn backfill_memories_fts(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DELETE FROM memories_fts
+             WHERE rowid NOT IN (SELECT id FROM memories);
+
+             DELETE FROM memories_fts
+             WHERE rowid IN (
+                SELECT f.rowid
+                FROM memories_fts f
+                JOIN memories m ON m.id = f.rowid
+                WHERE f.text_content IS NOT m.text_content
+                   OR f.memory_id IS NOT m.id
+                   OR f.drawer_id IS NOT (
+                      SELECT MAX(d.id) FROM drawers d WHERE d.embedding_id = m.id
+                   )
+             );
+
+             INSERT INTO memories_fts (rowid, text_content, memory_id, drawer_id)
+             SELECT
+                m.id,
+                m.text_content,
+                m.id,
+                (SELECT MAX(d.id) FROM drawers d WHERE d.embedding_id = m.id)
+             FROM memories m
+             WHERE NOT EXISTS (
+                SELECT 1 FROM memories_fts f WHERE f.rowid = m.id
+             );",
+        )?;
+        Ok(())
+    }
+
+    pub fn new_with_embedder(
+        db_path: impl AsRef<Path>,
+        index_path: impl AsRef<Path>,
+        embedder: Arc<Mutex<TextEmbedding>>,
+    ) -> Result<Self> {
+        Self::new_with_embedder_and_backend(
+            db_path,
+            index_path,
+            embedder,
+            VectorBackendKind::DEFAULT,
+        )
+    }
+
+    pub fn new_with_embedder_and_backend(
+        db_path: impl AsRef<Path>,
+        index_path: impl AsRef<Path>,
+        embedder: Arc<Mutex<TextEmbedding>>,
+        vector_backend_kind: VectorBackendKind,
+    ) -> Result<Self> {
+        let db_path = db_path.as_ref();
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Cannot create parent directory for SQLite at {:?}", db_path)
+                })?;
+            }
+        }
+
+        // 2. SQLite
+        let db = Connection::open(db_path)
+            .with_context(|| format!("Cannot open SQLite at {:?}", db_path))?;
+        Self::ensure_schema(&db)?;
+
+        // 3. Vector backend. The usearch path preserves the historical index
+        // file; alternative backends keep only an empty compatibility handle in
+        // `index` and own vectors through the shared backend contract.
         let index_path = index_path.as_ref();
-        let index = if index_path.exists() {
+        let index = if vector_backend_kind == VectorBackendKind::Usearch && index_path.exists() {
             let idx = build_index()?;
             idx.load(
                 index_path
@@ -165,14 +388,32 @@ impl VectorStorage {
             build_index()?
         };
 
+        let backend = match vector_backend_kind {
+            VectorBackendKind::Usearch => None,
+            VectorBackendKind::SqliteExact => Some(crate::vector_backend::create_vector_backend(
+                vector_backend_kind,
+                db_path,
+                VECTOR_DIMS,
+            )?),
+            VectorBackendKind::Qdrant | VectorBackendKind::Pgvector => {
+                Some(crate::vector_backend::create_vector_backend(
+                    vector_backend_kind,
+                    index_path,
+                    VECTOR_DIMS,
+                )?)
+            }
+        };
+
         let mut vs = Self {
             embedder,
             db,
             index,
+            backend,
+            vector_backend_kind,
         };
 
         // Round 5 Fix: Watchdog - Auto-heal if index is empty but DB is not
-        if vs.index.size() == 0 {
+        if vs.vector_len().unwrap_or(1) == 0 {
             if let Ok(count) = vs.memory_count() {
                 if count > 0 {
                     info!("Watchdog: Index is empty but DB has {count} records. Triggering hot-repair...");
@@ -182,6 +423,83 @@ impl VectorStorage {
         }
 
         Ok(vs)
+    }
+
+    fn vector_backend(&self) -> &dyn VectorBackend {
+        self.backend.as_deref().unwrap_or(&self.index)
+    }
+
+    /// Returns the selected vector backend kind.
+    pub fn vector_backend_kind(&self) -> VectorBackendKind {
+        self.vector_backend_kind
+    }
+
+    /// Insert or replace one raw vector through the selected backend.
+    pub fn upsert_vector(&self, key: u64, vector: &[f32]) -> Result<()> {
+        self.vector_backend().add(key, vector)
+    }
+
+    /// Delete one raw vector through the selected backend. Deletion is idempotent.
+    pub fn delete_vector(&self, key: u64) -> Result<()> {
+        self.vector_backend().delete(key)
+    }
+
+    /// Returns whether one vector key is present in the selected backend.
+    pub fn vector_contains(&self, key: u64) -> Result<bool> {
+        self.vector_backend().contains(key)
+    }
+
+    fn vector_len(&self) -> Result<usize> {
+        self.vector_backend().len()
+    }
+
+    /// Search nearest vector keys through the selected backend.
+    pub fn vector_search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
+        self.vector_backend().search(query, limit)
+    }
+
+    /// Search only the supplied vector keys through the selected backend.
+    pub fn vector_filtered_search(
+        &self,
+        query: &[f32],
+        limit: usize,
+        allowed_keys: &[u64],
+    ) -> Result<Vec<VectorHit>> {
+        self.vector_backend()
+            .filtered_search(query, limit, allowed_keys)
+    }
+
+    /// Re-embed every memory row into the selected vector backend.
+    /// Usearch receives a fresh compatibility HNSW index; service and exact
+    /// backends use their upsert contract.
+    pub fn rebuild_vectors(&mut self) -> Result<usize> {
+        let rows = {
+            let mut stmt = self.db.prepare("SELECT id, text_content FROM memories")?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        if self.vector_backend_kind == VectorBackendKind::Usearch {
+            let new_index = build_index()?;
+            let mut count = 0;
+            for (id, text) in rows {
+                let vector = self.embed_single(&text)?;
+                VectorBackend::add(&new_index, id as u64, &vector)?;
+                count += 1;
+            }
+            self.index = new_index;
+            return Ok(count);
+        }
+
+        let mut count = 0;
+        for (id, text) in rows {
+            let vector = self.embed_single(&text)?;
+            self.upsert_vector(id as u64, &vector)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn add_memory(
@@ -211,17 +529,7 @@ impl VectorStorage {
 
         let row_id = self.db.last_insert_rowid();
 
-        let needed = self.index.size() + 1;
-        if needed > self.index.capacity() {
-            let new_cap = (needed * 2).max(64);
-            self.index
-                .reserve(new_cap)
-                .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-        }
-
-        self.index
-            .add(row_id as u64, &vector)
-            .map_err(|e| anyhow!("usearch add failed: {e}"))?;
+        self.upsert_vector(row_id as u64, &vector)?;
 
         Ok(row_id)
     }
@@ -246,6 +554,182 @@ impl VectorStorage {
     ) -> Result<Vec<MemoryRecord>> {
         // Delegate to the generalized filtered search.
         self.search_filtered(query, Some(wing), Some(room), limit, at_time)
+    }
+
+    fn apply_max_distance(records: &mut Vec<MemoryRecord>, max_distance: Option<f32>) {
+        if let Some(cutoff) = max_distance.filter(|cutoff| *cutoff > 0.0) {
+            records.retain(|record| 1.0 - record.score <= cutoff);
+        }
+    }
+
+    fn hydrate_index_results(&self, keys: &[u64], distances: &[f32]) -> Result<Vec<MemoryRecord>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let id_placeholders: String = keys
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, text_content, wing, room, source_file, valid_from, valid_to, last_accessed, access_count, importance_score
+             FROM memories WHERE id IN ({id_placeholders})"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let result_ids: Vec<i64> = keys.iter().map(|&key| key as i64).collect();
+        let params_vec: Vec<&dyn rusqlite::ToSql> = result_ids
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
+        let mut record_map: std::collections::HashMap<i64, MemoryRecord> = stmt
+            .query_map(params_vec.as_slice(), |row| {
+                let last_accessed: i64 = row.get(7)?;
+                let access_count: i64 = row.get(8)?;
+                let base_score: f32 = row.get(9)?;
+                Ok(MemoryRecord {
+                    id: row.get(0)?,
+                    text_content: row.get(1)?,
+                    wing: row.get(2)?,
+                    room: row.get(3)?,
+                    source_file: row.get(4)?,
+                    valid_from: row.get(5)?,
+                    valid_to: row.get(6)?,
+                    score: 0.0,
+                    importance: compute_decayed_importance(base_score, last_accessed, access_count),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+
+        let mut ordered: Vec<MemoryRecord> = keys
+            .iter()
+            .zip(distances.iter())
+            .filter_map(|(&key, &dist)| {
+                let id = key as i64;
+                record_map.remove(&id).map(|mut rec| {
+                    rec.score = 1.0 - dist;
+                    rec
+                })
+            })
+            .collect();
+        ordered.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(ordered)
+    }
+
+    /// Vector search with SQL-enforced deterministic filters.
+    ///
+    /// Wing, room, source-file, and `[since, before)` bounds reduce the
+    /// candidate set in SQLite before the HNSW search. The cosine distance
+    /// cutoff is applied to distances returned by the vector index (SQLite has
+    /// no access to those distances).
+    pub fn search_filtered_with_filters(
+        &self,
+        query: &str,
+        wing: Option<&str>,
+        room: Option<&str>,
+        limit: usize,
+        at_time: Option<i64>,
+        filters: Option<&SearchFilters>,
+    ) -> Result<Vec<MemoryRecord>> {
+        let default_filters = SearchFilters::default();
+        let filters = filters.unwrap_or(&default_filters);
+
+        if wing.is_none() && room.is_none() && !filters.has_sql_filters() {
+            let mut records = self.search(query, limit)?;
+            Self::apply_max_distance(&mut records, filters.max_distance);
+            return Ok(records);
+        }
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        let at_time = at_time.unwrap_or_else(now_unix);
+        let query_vector = self.embed_single(query)?;
+        let mut clauses = vec![
+            "valid_from <= ?".to_string(),
+            "(valid_to IS NULL OR valid_to >= ?)".to_string(),
+        ];
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(at_time), Box::new(at_time)];
+
+        if let Some(w) = wing {
+            clauses.push("wing = ?".to_string());
+            values.push(Box::new(w.to_string()));
+        }
+        if let Some(r) = room {
+            clauses.push("room = ?".to_string());
+            values.push(Box::new(r.to_string()));
+        }
+        if let Some(source) = filters.source_file.as_deref() {
+            clauses.push("source_file = ?".to_string());
+            values.push(Box::new(source.to_string()));
+        }
+        if let Some(since) = filters.since_epoch {
+            clauses.push("valid_from >= ?".to_string());
+            values.push(Box::new(since));
+        }
+        if let Some(before) = filters.before_epoch {
+            clauses.push("valid_from < ?".to_string());
+            values.push(Box::new(before));
+        }
+
+        let sql = format!("SELECT id FROM memories WHERE {}", clauses.join(" AND "));
+        let params_ref: Vec<&dyn rusqlite::ToSql> = values.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = self.db.prepare(&sql)?;
+        let rows: Vec<i64> = stmt
+            .query_map(params_ref.as_slice(), |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let candidate_ids: Vec<u64> = rows.into_iter().map(|id| id as u64).collect();
+        if candidate_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let hits = self.vector_filtered_search(&query_vector, limit, &candidate_ids)?;
+        let keys: Vec<u64> = hits.iter().map(|hit| hit.key).collect();
+        let distances: Vec<f32> = hits.iter().map(|hit| hit.distance).collect();
+        let mut records = self.hydrate_index_results(&keys, &distances)?;
+        Self::apply_max_distance(&mut records, filters.max_distance);
+        Ok(records)
+    }
+
+    /// Computes the cosine distance from an embedded query to one indexed memory.
+    /// Returns `None` when the memory is absent from the vector index.
+    pub fn vector_distance_for_memory(&self, query_vector: &[f32], memory_id: i64) -> Option<f32> {
+        if query_vector.len() != VECTOR_DIMS {
+            return None;
+        }
+        if self.vector_backend_kind == VectorBackendKind::Usearch {
+            if !self.index.contains(memory_id as u64) {
+                return None;
+            }
+            let mut stored = [0.0_f32; VECTOR_DIMS];
+            let found = self.index.get(memory_id as u64, &mut stored).ok()?;
+            if found == 0 {
+                return None;
+            }
+            let dot: f32 = query_vector
+                .iter()
+                .zip(stored.iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            let query_norm: f32 = query_vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let stored_norm: f32 = stored.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if query_norm == 0.0 || stored_norm == 0.0 {
+                return None;
+            }
+            return Some(1.0 - dot / (query_norm * stored_norm));
+        }
+        self.vector_filtered_search(query_vector, 1, &[memory_id as u64])
+            .ok()?
+            .first()
+            .map(|hit| hit.distance)
     }
 
     /// Generalized filtered search: pre-filters candidate memory IDs by an
@@ -327,20 +811,15 @@ impl VectorStorage {
             return Ok(vec![]);
         }
 
-        let candidate_set: std::collections::HashSet<u64> = candidate_ids.iter().cloned().collect();
-        let results = self
-            .index
-            .filtered_search(&query_vector, limit, |key: u64| {
-                candidate_set.contains(&key)
-            })
-            .map_err(|e| anyhow!("usearch filtered_search failed: {e}"))?;
+        let hits = self.vector_filtered_search(&query_vector, limit, &candidate_ids)?;
+        let keys: Vec<u64> = hits.iter().map(|hit| hit.key).collect();
+        let distances: Vec<f32> = hits.iter().map(|hit| hit.distance).collect();
 
-        if results.keys.is_empty() {
+        if keys.is_empty() {
             return Ok(vec![]);
         }
 
-        let id_placeholders: String = results
-            .keys
+        let id_placeholders: String = keys
             .iter()
             .enumerate()
             .map(|(i, _)| format!("?{}", i + 1))
@@ -353,7 +832,7 @@ impl VectorStorage {
         );
 
         let mut stmt = self.db.prepare(&sql)?;
-        let result_ids: Vec<i64> = results.keys.iter().map(|&key| key as i64).collect();
+        let result_ids: Vec<i64> = keys.iter().map(|&key| key as i64).collect();
         let params_vec: Vec<&dyn rusqlite::ToSql> = result_ids
             .iter()
             .map(|id| id as &dyn rusqlite::ToSql)
@@ -381,10 +860,9 @@ impl VectorStorage {
             .map(|r| (r.id, r))
             .collect();
 
-        let mut ordered: Vec<MemoryRecord> = results
-            .keys
+        let mut ordered: Vec<MemoryRecord> = keys
             .iter()
-            .zip(results.distances.iter())
+            .zip(distances.iter())
             .filter_map(|(&key, &dist)| {
                 let id = key as i64;
                 record_map.remove(&id).map(|mut rec| {
@@ -408,17 +886,15 @@ impl VectorStorage {
         }
         let query_vector = self.embed_single(query)?;
 
-        let results = self
-            .index
-            .search(&query_vector, limit)
-            .map_err(|e| anyhow!("usearch search failed: {e}"))?;
+        let hits = self.vector_search(&query_vector, limit)?;
+        let keys: Vec<u64> = hits.iter().map(|hit| hit.key).collect();
+        let distances: Vec<f32> = hits.iter().map(|hit| hit.distance).collect();
 
-        if results.keys.is_empty() {
+        if keys.is_empty() {
             return Ok(vec![]);
         }
 
-        let id_placeholders: String = results
-            .keys
+        let id_placeholders: String = keys
             .iter()
             .enumerate()
             .map(|(i, _)| format!("?{}", i + 1))
@@ -431,7 +907,7 @@ impl VectorStorage {
         );
 
         let mut stmt = self.db.prepare(&sql)?;
-        let result_ids: Vec<i64> = results.keys.iter().map(|&key| key as i64).collect();
+        let result_ids: Vec<i64> = keys.iter().map(|&key| key as i64).collect();
         let params_vec: Vec<&dyn rusqlite::ToSql> = result_ids
             .iter()
             .map(|id| id as &dyn rusqlite::ToSql)
@@ -459,10 +935,9 @@ impl VectorStorage {
             .map(|r| (r.id, r))
             .collect();
 
-        let mut ordered: Vec<MemoryRecord> = results
-            .keys
+        let mut ordered: Vec<MemoryRecord> = keys
             .iter()
-            .zip(results.distances.iter())
+            .zip(distances.iter())
             .filter_map(|(&key, &dist)| {
                 let id = key as i64;
                 record_map.remove(&id).map(|mut rec| {
@@ -661,6 +1136,7 @@ impl VectorStorage {
     pub fn delete_memory(&self, id: i64) -> Result<()> {
         self.db
             .execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        self.delete_vector(id as u64)?;
         Ok(())
     }
 
@@ -692,18 +1168,10 @@ impl VectorStorage {
         let mut repaired = 0;
 
         for id in db_ids {
-            if !self.index.contains(id as u64) {
+            if !self.vector_contains(id as u64)? {
                 let record = self.get_memory_by_id(id)?;
                 let vector = self.embed_single(&record.text_content)?;
-
-                let needed = self.index.size() + 1;
-                if needed > self.index.capacity() {
-                    self.index.reserve(needed * 2)?;
-                }
-
-                self.index
-                    .add(id as u64, &vector)
-                    .map_err(|e| anyhow!("Repair failed for ID {id}: {e}"))?;
+                self.upsert_vector(id as u64, &vector)?;
                 repaired += 1;
             }
         }
@@ -714,9 +1182,60 @@ impl VectorStorage {
         Ok(repaired)
     }
 
+    /// Saves the usearch index to the unified path resolved from `config`.
+    pub fn save_index_for_config(&self, config: &crate::config::MempalaceConfig) -> Result<()> {
+        self.save_index(config.vectors_index_path())
+    }
+
+    /// Reads a key from `palace_meta`.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to read palace_meta")
+    }
+
+    /// Upserts a key/value entry in `palace_meta`.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO palace_meta (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .context("Failed to write palace_meta")?;
+        Ok(())
+    }
+
+    /// Returns the recorded embedder model name, if present.
+    pub fn embedder_model(&self) -> Result<Option<String>> {
+        self.get_meta("embedder_model")
+    }
+
+    /// Returns the recorded vector dimensions, if present and numeric.
+    pub fn embedder_dimensions(&self) -> Result<Option<usize>> {
+        Ok(self.get_meta("dimensions")?.and_then(|s| s.parse().ok()))
+    }
+
     pub fn save_index(&self, index_path: impl AsRef<Path>) -> Result<()> {
+        if self.vector_backend_kind != VectorBackendKind::Usearch {
+            return Ok(());
+        }
+        let index_path = index_path.as_ref();
+        if let Some(parent) = index_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "Cannot create parent directory for usearch index at {:?}",
+                        index_path
+                    )
+                })?;
+            }
+        }
         let path = index_path
-            .as_ref()
             .to_str()
             .ok_or_else(|| anyhow!("Non-UTF8 path"))?;
         self.index
@@ -735,7 +1254,7 @@ impl VectorStorage {
     }
 
     pub fn index_size(&self) -> usize {
-        self.index.size()
+        self.vector_len().unwrap_or(0)
     }
 
     pub fn embed_single(&self, text: &str) -> Result<Vec<f32>> {
@@ -800,16 +1319,7 @@ impl VectorStorage {
         // 1. Batch Embed
         let vectors = self.embed_batch(texts.clone())?;
 
-        // 2. Index Capacity Check - must do before DB transaction to minimize desync risk
-        let needed = self.index.size() + n;
-        if needed > self.index.capacity() {
-            let new_cap = (needed * 2).max(64);
-            self.index
-                .reserve(new_cap)
-                .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-        }
-
-        // 3. Database Transaction
+        // 2. Database Transaction
         let valid_from = now_unix();
         let mut ids = Vec::with_capacity(n);
 
@@ -837,9 +1347,7 @@ impl VectorStorage {
 
         // 4. Index Update
         for i in 0..n {
-            self.index
-                .add(ids[i] as u64, &vectors[i])
-                .map_err(|e| anyhow!("usearch add failed at index {i}: {e}"))?;
+            self.upsert_vector(ids[i] as u64, &vectors[i])?;
         }
 
         Ok(ids)

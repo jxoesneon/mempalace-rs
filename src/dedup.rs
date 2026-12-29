@@ -144,16 +144,12 @@ fn dedup_source_group(
         };
 
         let limit = kept_set.len();
+        let candidate_keys: Vec<u64> = kept_set.iter().map(|id| *id as u64).collect();
         let results = vs
-            .index
-            .filtered_search(&vector, limit, |key: u64| kept_set.contains(&(key as i64)))
-            .map_err(|e| anyhow!("usearch filtered_search failed for source {source}: {e}"))?;
+            .vector_filtered_search(&vector, limit, &candidate_keys)
+            .map_err(|e| anyhow!("vector filtered_search failed for source {source}: {e}"))?;
 
-        let is_duplicate = results
-            .keys
-            .iter()
-            .zip(results.distances.iter())
-            .any(|(key, dist)| kept_set.contains(&(*key as i64)) && *dist < threshold);
+        let is_duplicate = results.iter().any(|hit| hit.distance < threshold);
 
         if is_duplicate {
             deleted.push(record.id);

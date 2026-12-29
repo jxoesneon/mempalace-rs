@@ -324,6 +324,209 @@ pub struct Entity {
     pub context: String,
 }
 
+/// Options controlling reusable `--extract general` extraction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeneralExtractionOptions {
+    pub min_confidence: f32,
+    pub max_memories: Option<usize>,
+    pub normalize_input: bool,
+    pub strip_noise: bool,
+    pub include_facts: bool,
+    pub include_entities: bool,
+    pub source_file: Option<String>,
+    pub agent: Option<String>,
+    pub authored_at: Option<String>,
+    pub origin: Option<String>,
+}
+
+impl Default for GeneralExtractionOptions {
+    fn default() -> Self {
+        Self {
+            min_confidence: 0.3,
+            max_memories: None,
+            normalize_input: true,
+            strip_noise: true,
+            include_facts: true,
+            include_entities: true,
+            source_file: None,
+            agent: None,
+            authored_at: None,
+            origin: None,
+        }
+    }
+}
+
+/// A memory drawer produced by general extraction with provenance metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneralMemoryDrawer {
+    pub content: String,
+    pub memory_type: MemoryType,
+    pub room: String,
+    pub confidence: f32,
+    pub keywords: Vec<String>,
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Complete output of [`extract_general`], ready for filing or CLI reporting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeneralExtractionResult {
+    pub normalized_format: String,
+    pub noise_stripped: bool,
+    pub memories: Vec<GeneralMemoryDrawer>,
+    pub facts: Option<ExtractedFacts>,
+    pub entities: Vec<Entity>,
+    pub timestamps: Vec<String>,
+    pub first_timestamp: Option<String>,
+    pub last_timestamp: Option<String>,
+    pub counts_by_type: HashMap<String, usize>,
+    pub warnings: Vec<String>,
+}
+
+/// Map a [`MemoryType`] to its canonical palace room name.
+pub fn memory_type_to_room(memory_type: &MemoryType) -> &'static str {
+    match memory_type {
+        MemoryType::Decision => "decisions",
+        MemoryType::Preference => "preferences",
+        MemoryType::Milestone => "milestones",
+        MemoryType::Problem => "problems",
+        MemoryType::Emotional => "emotional",
+    }
+}
+
+/// Reusable library entry point for `--extract general`.
+///
+/// Normalizes supported chat transcript exports, strips line-anchored noise
+/// tags when requested, extracts the 5 heuristic memory types (decisions,
+/// preferences, milestones, problems, emotional moments), and attaches
+/// provenance metadata to every returned drawer. Zero external API calls.
+pub fn extract_general(text: &str, options: &GeneralExtractionOptions) -> GeneralExtractionResult {
+    if text.trim().is_empty() {
+        return GeneralExtractionResult::default();
+    }
+
+    let (working_text, format_str, noise_stripped, timestamps, first_ts, last_ts, warnings) =
+        if options.normalize_input {
+            let norm = crate::normalize::normalize_transcript_detailed(text);
+            (
+                norm.text,
+                norm.format.as_str().to_string(),
+                norm.noise_stripped,
+                norm.timestamps,
+                norm.first_timestamp,
+                norm.last_timestamp,
+                norm.warnings,
+            )
+        } else if options.strip_noise {
+            let (cleaned, stripped) = crate::normalize::strip_noise_with_report(text);
+            (
+                cleaned,
+                "raw".to_string(),
+                stripped,
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            )
+        } else {
+            (
+                text.to_string(),
+                "raw".to_string(),
+                false,
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+            )
+        };
+
+    let raw_memories = extract_memories(&working_text);
+    let mut memories = Vec::new();
+    let mut counts_by_type: HashMap<String, usize> = HashMap::new();
+
+    for fact in raw_memories {
+        if fact.confidence < options.min_confidence {
+            continue;
+        }
+        if let Some(limit) = options.max_memories {
+            if memories.len() >= limit {
+                break;
+            }
+        }
+        let room = memory_type_to_room(&fact.memory_type).to_string();
+        *counts_by_type.entry(room.clone()).or_insert(0) += 1;
+
+        let mut meta = serde_json::Map::new();
+        meta.insert("extract_mode".to_string(), serde_json::json!("general"));
+        meta.insert("memory_type".to_string(), serde_json::json!(room));
+        meta.insert("room".to_string(), serde_json::json!(room));
+        meta.insert(
+            "confidence".to_string(),
+            serde_json::json!((fact.confidence * 1000.0).round() / 1000.0),
+        );
+        meta.insert("keywords".to_string(), serde_json::json!(fact.keywords));
+        meta.insert(
+            "transcript_format".to_string(),
+            serde_json::json!(format_str),
+        );
+        meta.insert(
+            "noise_stripped".to_string(),
+            serde_json::json!(noise_stripped),
+        );
+        if let Some(src) = &options.source_file {
+            meta.insert("source_file".to_string(), serde_json::json!(src));
+        }
+        if let Some(agent) = &options.agent {
+            meta.insert("agent".to_string(), serde_json::json!(agent));
+            meta.insert("added_by".to_string(), serde_json::json!(agent));
+        }
+        if let Some(authored) = options.authored_at.as_ref().or(first_ts.as_ref()) {
+            meta.insert("authored_at".to_string(), serde_json::json!(authored));
+        }
+        if let Some(ts) = &first_ts {
+            meta.insert("first_timestamp".to_string(), serde_json::json!(ts));
+        }
+        if let Some(ts) = &last_ts {
+            meta.insert("last_timestamp".to_string(), serde_json::json!(ts));
+        }
+        if let Some(origin) = &options.origin {
+            meta.insert("origin".to_string(), serde_json::json!(origin));
+        }
+
+        memories.push(GeneralMemoryDrawer {
+            content: fact.content,
+            memory_type: fact.memory_type,
+            room,
+            confidence: fact.confidence,
+            keywords: fact.keywords,
+            metadata: meta,
+        });
+    }
+
+    let facts = if options.include_facts {
+        Some(extract_facts(&working_text))
+    } else {
+        None
+    };
+    let entities = if options.include_entities {
+        extract_entities(&working_text)
+    } else {
+        Vec::new()
+    };
+
+    GeneralExtractionResult {
+        normalized_format: format_str,
+        noise_stripped,
+        memories,
+        facts,
+        entities,
+        timestamps,
+        first_timestamp: first_ts,
+        last_timestamp: last_ts,
+        counts_by_type,
+        warnings,
+    }
+}
+
 /// Extract all supported structured facts from `text`.
 ///
 /// The returned [`ExtractedFacts`] contains unique entries for URLs, emails,
@@ -1136,5 +1339,48 @@ mod tests {
         assert!(entities
             .iter()
             .any(|e| e.kind == "project" && e.name == "MemPalace"));
+    }
+
+    #[test]
+    fn test_extract_general_normalizes_strips_noise_and_preserves_provenance() {
+        let jsonl = r#"{"type":"user","timestamp":"2026-04-01T10:00:00Z","message":{"content":"<system-reminder>\ninternal noise\n</system-reminder>\nWe decided to use Rust because of memory safety and speed."}}
+{"type":"assistant","timestamp":"2026-04-01T10:00:04Z","message":{"content":"Great call! I prefer functional style over imperative for parsers. We finally shipped v0.6.0 and it works!"}}"#;
+        let opts = GeneralExtractionOptions {
+            source_file: Some("session.jsonl".to_string()),
+            agent: Some("claude-code".to_string()),
+            origin: Some("ai_dialogue".to_string()),
+            ..Default::default()
+        };
+        let res = extract_general(jsonl, &opts);
+        assert_eq!(res.normalized_format, "claude_code_jsonl");
+        assert!(res.noise_stripped);
+        assert!(!res.memories.is_empty());
+        assert_eq!(res.first_timestamp.as_deref(), Some("2026-04-01T10:00:00Z"));
+        assert_eq!(res.last_timestamp.as_deref(), Some("2026-04-01T10:00:04Z"));
+        for mem in &res.memories {
+            assert!(!mem.content.contains("system-reminder"));
+            assert_eq!(mem.metadata["extract_mode"], "general");
+            assert_eq!(mem.metadata["source_file"], "session.jsonl");
+            assert_eq!(mem.metadata["agent"], "claude-code");
+            assert_eq!(mem.metadata["authored_at"], "2026-04-01T10:00:00Z");
+            assert_eq!(mem.metadata["origin"], "ai_dialogue");
+        }
+        assert!(res.facts.is_some());
+    }
+
+    #[test]
+    fn test_extract_general_honors_confidence_and_max_limit() {
+        let text = "We decided to go with Rust because of safety.\n\nI prefer snake_case for functions.\n\nFinally solved the production crash and it works!";
+        let opts = GeneralExtractionOptions {
+            min_confidence: 0.3,
+            max_memories: Some(1),
+            include_facts: false,
+            include_entities: false,
+            ..Default::default()
+        };
+        let res = extract_general(text, &opts);
+        assert_eq!(res.memories.len(), 1);
+        assert!(res.facts.is_none());
+        assert!(res.entities.is_empty());
     }
 }

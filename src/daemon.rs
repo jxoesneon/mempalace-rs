@@ -87,16 +87,11 @@ pub struct DaemonStatus {
     pub interval_seconds: u64,
 }
 
-/// A single pending daemon job.
-///
-/// This is a placeholder for the upstream job queue. It is intentionally
-/// minimal so the CLI can expose `daemon jobs` without blocking the build.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DaemonJob {
-    pub id: String,
-    pub kind: String,
-    pub status: String,
-}
+pub use crate::daemon_queue::{
+    daemon_endpoint_path, ensure_daemon_token, read_daemon_endpoint, read_daemon_token,
+    run_http_queue_foreground, start_http_queue, wait_for_job, DaemonEndpoint, DaemonHttpConfig,
+    DaemonHttpHandle, DaemonJob, QueueStore, DAEMON_HOST, TERMINAL_JOB_STATES,
+};
 
 /// In-process background worker for Mempalace.
 ///
@@ -211,8 +206,8 @@ impl Daemon {
 
     /// Return the list of pending daemon jobs.
     ///
-    /// The full job queue is not yet implemented; this returns an empty list
-    /// so the CLI can expose the upstream `daemon jobs` command.
+    /// In-process maintenance daemons do not own queue state directly; the
+    /// authenticated HTTP queue lives in `daemon_queue` and is wired by the CLI.
     pub async fn list_jobs(&self) -> Result<Vec<DaemonJob>> {
         Ok(Vec::new())
     }
