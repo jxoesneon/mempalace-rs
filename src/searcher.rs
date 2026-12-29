@@ -54,10 +54,10 @@ impl Searcher {
         };
 
         if store_guard.is_none() {
-            // Graceful initialization: if it fails, we keep it as None but don't panic/err
-            if let Ok(store) = VectorStorage::open_for_config(&self.config) {
-                *store_guard = Some(store);
-            }
+            // Vector operations must not silently downgrade to empty results when
+            // the configured embedder is incompatible with the palace metadata.
+            let store = VectorStorage::open_for_config(&self.config)?;
+            *store_guard = Some(store);
         }
         Ok(store_guard)
     }

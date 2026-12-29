@@ -524,8 +524,18 @@ pub fn prune_orphans(
 
         if let Some(idx_path) = index_path.filter(|p| p.exists()) {
             if let Some(idx_str) = idx_path.to_str() {
+                let index_dimensions = conn
+                    .query_row(
+                        "SELECT value FROM palace_meta WHERE key = 'dimensions'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|dimensions| *dimensions > 0)
+                    .unwrap_or(crate::config::DEFAULT_EMBEDDING_DIMENSIONS);
                 let opts = IndexOptions {
-                    dimensions: 384,
+                    dimensions: index_dimensions,
                     metric: MetricKind::Cos,
                     quantization: ScalarKind::F32,
                     connectivity: 16,

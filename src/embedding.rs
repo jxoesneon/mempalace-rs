@@ -10,9 +10,21 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 /// Something that can turn text into a vector.
+///
+/// Embedding identity methods default to `unknown`/`0` for test doubles and
+/// legacy callers. Production providers override them; vector storage refuses
+/// to open or write when they remain incomplete.
 pub trait Embedder: Send + Sync {
     fn embed(&self, text: &str) -> Result<Vec<f32>>;
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    fn model_name(&self) -> String {
+        "unknown".to_string()
+    }
+
+    fn dimensions(&self) -> usize {
+        0
+    }
 }
 
 /// Production embedder backed by the global fastembed singleton.

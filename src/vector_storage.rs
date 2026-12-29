@@ -17,8 +17,8 @@ use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::vector_backend::{VectorBackend, VectorBackendKind, VectorHit};
 
-pub const VECTOR_DIMS: usize = 384;
-pub const DEFAULT_EMBEDDER_MODEL: &str = "AllMiniLML6V2";
+pub const VECTOR_DIMS: usize = crate::config::DEFAULT_EMBEDDING_DIMENSIONS;
+pub const DEFAULT_EMBEDDER_MODEL: &str = crate::config::DEFAULT_EMBEDDING_MODEL;
 const HNSW_M: usize = 16;
 const HNSW_EF_CONSTRUCTION: usize = 128;
 pub const MAX_TOTAL_MEMORIES: u64 = 100_000;
@@ -81,9 +81,9 @@ fn compute_decayed_importance(base_score: f32, last_accessed: i64, access_count:
     base_score * 0.9f32.powf(days_since) * freq_boost
 }
 
-fn build_index() -> Result<Index> {
+fn build_index(dimensions: usize) -> Result<Index> {
     let opts = IndexOptions {
-        dimensions: VECTOR_DIMS,
+        dimensions,
         metric: MetricKind::Cos,
         quantization: ScalarKind::F32,
         connectivity: HNSW_M,
@@ -96,7 +96,7 @@ fn build_index() -> Result<Index> {
 
 /// The pure-Rust vector storage engine combining SQLite metadata and usearch HNSW index.
 pub struct VectorStorage {
-    pub embedder: Arc<Mutex<TextEmbedding>>,
+    pub embedder: Arc<dyn crate::embedding::Embedder>,
     pub db: Connection,
     /// Compatibility handle to the default usearch HNSW index. Alternative
     /// backends use `backend`; this empty usearch index remains public so the
@@ -104,6 +104,7 @@ pub struct VectorStorage {
     pub index: Index,
     backend: Option<Box<dyn VectorBackend>>,
     vector_backend_kind: VectorBackendKind,
+    embedding_dimensions: usize,
 }
 
 fn env_vector_backend_kind() -> Result<VectorBackendKind> {
@@ -118,22 +119,30 @@ fn env_vector_backend_kind() -> Result<VectorBackendKind> {
 
 impl VectorStorage {
     /// Opens vector storage at the unified paths and backend resolved from `config`.
+    ///
+    /// This is the operational entry point used by mining, search, MCP, and
+    /// services. It honors the configured provider (`minilm` local fastembed by
+    /// default, or opt-in `openai-compat`) and validates the palace vector-space
+    /// metadata before opening the vector index.
     pub fn open_for_config(config: &crate::config::MempalaceConfig) -> Result<Self> {
-        let embedder = crate::embedder_factory::EmbedderFactory::get_embedder()?;
-        Self::new_with_embedder_and_backend(
+        let (embedder, identity) = crate::embedder::embedder_for_config(config)?;
+        Self::new_with_provider_and_backend(
             config.vectors_db_path(),
             config.vectors_index_path(),
             embedder,
+            identity,
             config.vector_backend_kind()?,
         )
     }
 
     pub fn new(db_path: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
-        let embedder = crate::embedder_factory::EmbedderFactory::get_embedder()?;
-        Self::new_with_embedder_and_backend(
+        let config = crate::config::MempalaceConfig::default();
+        let (embedder, identity) = crate::embedder::embedder_for_config(&config)?;
+        Self::new_with_provider_and_backend(
             db_path,
             index_path,
             embedder,
+            identity,
             env_vector_backend_kind()?,
         )
     }
@@ -232,48 +241,6 @@ impl VectorStorage {
             ",
         )?;
 
-        // Record embedder identity metadata without overwriting existing values.
-        db.execute(
-            "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
-            params![DEFAULT_EMBEDDER_MODEL],
-        )?;
-        db.execute(
-            "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('dimensions', ?1)",
-            params![VECTOR_DIMS.to_string()],
-        )?;
-
-        // Validate recorded embedder metadata against the active index configuration.
-        let stored_dims: Option<String> = db
-            .query_row(
-                "SELECT value FROM palace_meta WHERE key = 'dimensions'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(dims_str) = stored_dims {
-            if let Ok(dims) = dims_str.parse::<usize>() {
-                if dims != VECTOR_DIMS {
-                    return Err(anyhow!(
-                        "Palace vector dimension mismatch: palace recorded {dims}, active embedder produces {VECTOR_DIMS}"
-                    ));
-                }
-            }
-        }
-        let stored_model: Option<String> = db
-            .query_row(
-                "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(model) = stored_model {
-            if model != DEFAULT_EMBEDDER_MODEL {
-                tracing::warn!(
-                    "Palace embedder model mismatch: palace recorded '{model}', active embedder is '{DEFAULT_EMBEDDER_MODEL}'"
-                );
-            }
-        }
-
         {
             let mut check_stmt = db.prepare("PRAGMA table_info(memories)")?;
             let mut has_accessed = false;
@@ -357,6 +324,31 @@ impl VectorStorage {
         embedder: Arc<Mutex<TextEmbedding>>,
         vector_backend_kind: VectorBackendKind,
     ) -> Result<Self> {
+        // Compatibility constructor for tests and legacy callers that already
+        // own a fastembed session. Operational commands use open_for_config,
+        // which can select either the local provider or openai-compat.
+        let config = crate::config::MempalaceConfig::default();
+        let local = crate::embedder::LocalFastEmbedder::from_existing(embedder, &config)?;
+        let identity = crate::embedder::EmbedderIdentity::new(
+            crate::embedding::Embedder::model_name(&local),
+            crate::embedding::Embedder::dimensions(&local),
+        );
+        Self::new_with_provider_and_backend(
+            db_path,
+            index_path,
+            Arc::new(local),
+            identity,
+            vector_backend_kind,
+        )
+    }
+
+    fn new_with_provider_and_backend(
+        db_path: impl AsRef<Path>,
+        index_path: impl AsRef<Path>,
+        embedder: Arc<dyn crate::embedding::Embedder>,
+        identity: crate::embedder::EmbedderIdentity,
+        vector_backend_kind: VectorBackendKind,
+    ) -> Result<Self> {
         let db_path = db_path.as_ref();
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -370,13 +362,21 @@ impl VectorStorage {
         let db = Connection::open(db_path)
             .with_context(|| format!("Cannot open SQLite at {:?}", db_path))?;
         Self::ensure_schema(&db)?;
+        crate::embedder::validate_or_record_palace_embedder_identity(&db, &identity)?;
+        let dimensions = identity.dimensions;
+        if dimensions == 0 {
+            return Err(anyhow!(
+                "active embedder '{}' has unknown dimensions; refusing to open vector storage",
+                identity.model_name
+            ));
+        }
 
         // 3. Vector backend. The usearch path preserves the historical index
         // file; alternative backends keep only an empty compatibility handle in
         // `index` and own vectors through the shared backend contract.
         let index_path = index_path.as_ref();
         let index = if vector_backend_kind == VectorBackendKind::Usearch && index_path.exists() {
-            let idx = build_index()?;
+            let idx = build_index(dimensions)?;
             idx.load(
                 index_path
                     .to_str()
@@ -385,7 +385,7 @@ impl VectorStorage {
             .map_err(|e| anyhow!("Failed to load usearch index: {e}"))?;
             idx
         } else {
-            build_index()?
+            build_index(dimensions)?
         };
 
         let backend = match vector_backend_kind {
@@ -393,13 +393,13 @@ impl VectorStorage {
             VectorBackendKind::SqliteExact => Some(crate::vector_backend::create_vector_backend(
                 vector_backend_kind,
                 db_path,
-                VECTOR_DIMS,
+                dimensions,
             )?),
             VectorBackendKind::Qdrant | VectorBackendKind::Pgvector => {
                 Some(crate::vector_backend::create_vector_backend(
                     vector_backend_kind,
                     index_path,
-                    VECTOR_DIMS,
+                    dimensions,
                 )?)
             }
         };
@@ -410,6 +410,7 @@ impl VectorStorage {
             index,
             backend,
             vector_backend_kind,
+            embedding_dimensions: dimensions,
         };
 
         // Round 5 Fix: Watchdog - Auto-heal if index is empty but DB is not
@@ -482,7 +483,7 @@ impl VectorStorage {
         };
 
         if self.vector_backend_kind == VectorBackendKind::Usearch {
-            let new_index = build_index()?;
+            let new_index = build_index(self.embedding_dimensions)?;
             let mut count = 0;
             for (id, text) in rows {
                 let vector = self.embed_single(&text)?;
@@ -702,14 +703,14 @@ impl VectorStorage {
     /// Computes the cosine distance from an embedded query to one indexed memory.
     /// Returns `None` when the memory is absent from the vector index.
     pub fn vector_distance_for_memory(&self, query_vector: &[f32], memory_id: i64) -> Option<f32> {
-        if query_vector.len() != VECTOR_DIMS {
+        if query_vector.len() != self.embedding_dimensions {
             return None;
         }
         if self.vector_backend_kind == VectorBackendKind::Usearch {
             if !self.index.contains(memory_id as u64) {
                 return None;
             }
-            let mut stored = [0.0_f32; VECTOR_DIMS];
+            let mut stored = vec![0.0_f32; self.embedding_dimensions];
             let found = self.index.get(memory_id as u64, &mut stored).ok()?;
             if found == 0 {
                 return None;
@@ -1259,13 +1260,16 @@ impl VectorStorage {
 
     pub fn embed_single(&self, text: &str) -> Result<Vec<f32>> {
         let safe_text = text.chars().take(8192).collect::<String>();
-        let mut embedder = self.embedder.lock().expect("embedder mutex poisoned");
-        let mut batch = embedder
-            .embed(vec![safe_text], None)
-            .context("fastembed failed")?;
-        let vec = batch.pop().ok_or_else(|| anyhow!("Empty batch"))?;
-        if vec.len() != VECTOR_DIMS {
-            return Err(anyhow!("Expected {VECTOR_DIMS}-dim, got {}", vec.len()));
+        let vec = self
+            .embedder
+            .embed(&safe_text)
+            .context("configured embedding provider failed")?;
+        if vec.len() != self.embedding_dimensions {
+            return Err(anyhow!(
+                "Embedding dimension mismatch: palace expects {} dimensions, active embedder produced {}",
+                self.embedding_dimensions,
+                vec.len()
+            ));
         }
         Ok(vec)
     }
@@ -1279,10 +1283,26 @@ impl VectorStorage {
             .into_iter()
             .map(|t| t.chars().take(8192).collect::<String>())
             .collect();
-        let mut embedder = self.embedder.lock().expect("embedder mutex poisoned");
-        let embeddings = embedder
-            .embed(safe_texts, None)
-            .context("fastembed failed")?;
+        let embeddings = self
+            .embedder
+            .embed_batch(&safe_texts)
+            .context("configured embedding provider batch failed")?;
+        if embeddings.len() != safe_texts.len() {
+            return Err(anyhow!(
+                "embedding provider returned {} vectors for {} inputs",
+                embeddings.len(),
+                safe_texts.len()
+            ));
+        }
+        for vector in &embeddings {
+            if vector.len() != self.embedding_dimensions {
+                return Err(anyhow!(
+                    "Embedding dimension mismatch: palace expects {} dimensions, active embedder produced {}",
+                    self.embedding_dimensions,
+                    vector.len()
+                ));
+            }
+        }
         Ok(embeddings)
     }
 
