@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DiaryEntry {
@@ -18,7 +18,13 @@ pub struct Diary {
 
 impl Diary {
     pub fn new<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        let conn = Connection::open(db_path)?;
+        let path = db_path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
         let diary = Diary { conn };
         diary.init_db()?;
         Ok(diary)
@@ -140,32 +146,60 @@ impl Diary {
     }
 }
 
-pub fn get_diary_path() -> String {
-    let home = crate::config::home_dir();
-    let path = std::path::PathBuf::from(&home)
-        .join(".mempalace")
-        .join("diary.db");
-
-    // Ensure the parent directory exists
+/// Resolves the diary SQLite database path from `config` and ensures its parent directory exists.
+pub fn get_diary_path_for_config(config: &crate::config::MempalaceConfig) -> PathBuf {
+    let path = config.diary_db_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
     }
-
-    path.to_string_lossy().to_string()
+    path
 }
 
-pub fn write_diary(agent: &str, content: &str) -> Result<()> {
-    let path = get_diary_path();
+/// Writes a diary entry into the palace configured by `config`.
+pub fn write_diary_for_config(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    content: &str,
+) -> Result<()> {
+    let path = get_diary_path_for_config(config);
     let diary = Diary::new(&path)?;
     let id = diary.write_entry(agent, content)?;
     tracing::info!("✓ Diary entry {} written for agent {}", id, agent);
     Ok(())
 }
 
-pub fn read_diary(agent: &str, last_n: usize) -> Result<Vec<DiaryEntry>> {
-    let path = get_diary_path();
+/// Reads the last `last_n` diary entries for `agent` from the palace configured by `config`.
+pub fn read_diary_for_config(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    last_n: usize,
+) -> Result<Vec<DiaryEntry>> {
+    let path = get_diary_path_for_config(config);
     let diary = Diary::new(&path)?;
     diary.read_entries(agent, last_n)
+}
+
+/// Resolves the diary database path using `MempalaceConfig::default()`.
+///
+/// Honors `MEMPALACE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `MEMPALACE_PALACE_PATH`,
+/// and legacy fallback to `~/.mempalace/diary.db` when present.
+pub fn get_diary_path() -> String {
+    let config = crate::config::MempalaceConfig::default();
+    get_diary_path_for_config(&config)
+        .to_string_lossy()
+        .to_string()
+}
+
+pub fn write_diary(agent: &str, content: &str) -> Result<()> {
+    let config = crate::config::MempalaceConfig::default();
+    write_diary_for_config(&config, agent, content)
+}
+
+pub fn read_diary(agent: &str, last_n: usize) -> Result<Vec<DiaryEntry>> {
+    let config = crate::config::MempalaceConfig::default();
+    read_diary_for_config(&config, agent, last_n)
 }
 
 #[cfg(test)]

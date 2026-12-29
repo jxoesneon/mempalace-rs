@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-05-01T10:00:00Z","message":{"content":"<system-reminder>\nhook secret context\n</system-reminder>\nCURRENT TIME: 2026-05-01\nWe decided to use Rust for the storage engine because of memory safety and speed."}}
+{"type":"assistant","timestamp":"2026-05-01T10:00:05Z","message":{"content":[{"type":"text","text":"Great call! Let us benchmark the database api module."},{"type":"tool_use","id":"call_1","name":"Bash"}]}}
+{"type":"user","timestamp":"2026-05-01T10:00:06Z","message":{"content":[{"type":"tool_result","tool_use_id":"call_1","content":"All 42 tests passed."}]}}
+{"type":"assistant","timestamp":"2026-05-01T10:00:10Z","message":{"content":"I prefer snake_case for Rust modules. We finally shipped v0.6.0 and it works!"}}

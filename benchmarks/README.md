@@ -15,48 +15,53 @@ cargo bench
 <!-- BENCH_TABLE_START -->
 | Operation          | Throughput        | Latency |
 |--------------------|-------------------|---------|
-| AAAK Compression   | ~2456 ops/sec     | 407 µs  |
-| Entity Detection   | ~359920 ops/sec   | 3 µs    |
-| Token Counting     | ~4421993 ops/sec  | 226 ns  |
-| Compression Stats  | ~1927062 ops/sec  | 519 ns  |
+| AAAK Compression   | ~7729 ops/sec     | 129 µs  |
+| Entity Detection   | ~423492 ops/sec   | 2 µs    |
+| Token Counting     | ~6788222 ops/sec  | 147 ns  |
+| Compression Stats  | ~2502359 ops/sec  | 400 ns  |
 <!-- BENCH_TABLE_END -->
 
-**Binary Size**: 7.9 MB (release build)  
-**Cold Start**: ~300 ms  
+**Binary Size**: 7.9 MB (release build)
+**Cold Start**: ~300 ms
 **Memory Usage**: ~50 MB baseline
 
-## 2026 Gold Standard Validation
+## Synthetic validation suites
 
-MemPalace-RS adheres to the **2026 Gold Standards** for AI memory validation. We have replaced legacy benchmarks (like LoCoMo and LongMemEval) with a rigorous suite designed to prevent "benchmaxx" fraud.
+RULER, StructMemEval, BABILong, and BEAM are local synthetic regression suites. They are useful for detecting implementation regressions, but they are not independent real-world accuracy benchmarks. In particular, the current BEAM implementation uses `MockJudge`, so its score must not be presented as externally validated quality.
 
 <!-- GOLD_STANDARD_START -->
 | Benchmark | Score | Metric | Latency |
 |-----------|-------|--------|---------|
-| **RULER     ** | 1.000 | nDCG       | 147.0 ms |
-| **STRUCTMEM ** | 1.000 | Structural | 46.0 ms |
-| **BABILONG  ** | 1.000 | Reasoning  | 49.0 ms |
-| **BEAM      ** | 1.000 | Nugget     | 32.0 ms |
+| **RULER     ** | 1.000 | nDCG       | 116.0 ms |
+| **STRUCTMEM ** | 1.000 | Structural | 37.0 ms |
+| **BABILONG  ** | 1.000 | Reasoning  | 42.0 ms |
+| **BEAM      ** | 1.000 | Nugget     | 23.0 ms |
 <!-- GOLD_STANDARD_END -->
 
-> [!IMPORTANT]
-> See [benchmarks/2026_GOLD_STANDARDS.md](2026_GOLD_STANDARDS.md) for full implementation details and anti-fraud methodology.
+The perfect scores above are synthetic smoke-test results, not evidence of full-dataset memory accuracy.
 
-## Performance Notes
+## Real-dataset smoke benchmark
 
-- Rust port is **~10x faster** than Python equivalent
-- Vector search is fully local (no network I/O overhead)
-- SQLite operations are negligible (<1ms)
-- AAAK compression adds minimal overhead (~20µs per 1KB)
+A five-instance fixture copied verbatim (with only JSON formatting normalized) from the MIT-licensed `xiaowu0162/longmemeval-cleaned` dataset is committed at [`fixtures/longmemeval_s_smoke.json`](fixtures/longmemeval_s_smoke.json). It covers five LongMemEval question types and evaluates evidence-session retrieval using the real vector-storage path. No LLM judge is used.
 
-## Comparison with Python
+Run it with:
 
-| Benchmark              | Python  | Rust    | Speedup |
-| ---------------------- | ------- | ------- | ------- |
-| File Mining (100MB)    | ~2 min  | ~15 sec | **8x**  |
-| AAAK Compression (1KB) | ~200 µs | ~20 µs  | **10x** |
-| Entity Detection       | ~50 µs  | ~5 µs   | **10x** |
+```bash
+mempalace benchmark longmemeval \
+  --path benchmarks/fixtures/longmemeval_s_smoke.json \
+  --mode raw \
+  --output target/longmemeval-fixture-results.json
+```
 
-Benchmarked on Apple Silicon M4, 16GB RAM
+The command prints deterministic JSON containing fixture identity/hash, question count, R@5, R@10, nDCG@10, and per-question retrieved session ranks. Wall-clock timings are intentionally excluded from the emitted JSON so repeated runs are comparable.
+
+This is a **smoke fixture, not full LongMemEval**. Do not compare its score with full 500-instance LongMemEval-S results.
+
+## Performance notes
+
+- Vector search and storage are local; there is no vector-service network I/O in the default path.
+- SQLite metadata operations are normally small compared with embedding generation.
+- Prior Python-vs-Rust speedup claims removed from this file were not backed by a reproducible committed benchmark harness. Re-add comparative numbers only with dataset, hardware, commit, command, and raw output.
 
 ## Running All Tests
 

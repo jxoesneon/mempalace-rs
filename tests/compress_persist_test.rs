@@ -22,9 +22,7 @@ fn compress_rewrites_drawer_journals_revision_and_dry_run_preserves_bytes() {
     )
     .unwrap();
 
-    let db_path = config.config_dir.join("vectors.db");
-    let index_path = config.config_dir.join("vectors.usearch");
-    let mut storage = VectorStorage::new(&db_path, &index_path).unwrap();
+    let mut storage = VectorStorage::open_for_config(&config).unwrap();
     let original = "Alice met Bob in the technical room. They wrote notes about local memory storage and offline search quality. The notes mention indexing, retrieval, and durable transcripts.";
     let untouched = "Carol keeps a separate note in another wing that must remain verbatim.";
     let id = storage
@@ -39,7 +37,7 @@ fn compress_rewrites_drawer_journals_revision_and_dry_run_preserves_bytes() {
     let other_id = storage
         .add_memory(untouched, "other", "notes", Some("other.md"), Some(1.0))
         .unwrap();
-    storage.save_index(&index_path).unwrap();
+    storage.save_index_for_config(&config).unwrap();
     drop(storage);
 
     let entity_config = palace_dir.join("entities.json");
@@ -55,7 +53,7 @@ fn compress_rewrites_drawer_journals_revision_and_dry_run_preserves_bytes() {
     assert!(dry.dry_run);
     assert_eq!(dry.compressed, 0);
 
-    let storage = VectorStorage::new(&db_path, &index_path).unwrap();
+    let storage = VectorStorage::open_for_config(&config).unwrap();
     assert_eq!(storage.get_memory_by_id(id).unwrap().text_content, original);
     assert!(!revisions_path(&config).exists());
     drop(storage);
@@ -72,7 +70,7 @@ fn compress_rewrites_drawer_journals_revision_and_dry_run_preserves_bytes() {
     assert_eq!(report.compressed, 1);
     assert!(report.compressed_chars > 0);
 
-    let storage = VectorStorage::new(&db_path, &index_path).unwrap();
+    let storage = VectorStorage::open_for_config(&config).unwrap();
     let compressed = storage.get_memory_by_id(id).unwrap().text_content;
     assert_ne!(compressed, original);
     assert!(

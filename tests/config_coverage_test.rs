@@ -69,8 +69,8 @@ fn test_config_malformed_json() {
     let dir = tempdir().unwrap();
     let config_dir = dir.path().to_path_buf();
     fs::write(config_dir.join("config.json"), "{ invalid }").unwrap();
-    let config = MempalaceConfig::new(Some(config_dir));
-    assert!(config.palace_path.contains(".mempalace/palace"));
+    let config = MempalaceConfig::new(Some(config_dir.clone()));
+    assert_eq!(config.resolved_palace_path(), config_dir.join("palace"));
 }
 
 #[test]
@@ -78,8 +78,8 @@ fn test_config_null_json() {
     let dir = tempdir().unwrap();
     let config_dir = dir.path().to_path_buf();
     fs::write(config_dir.join("config.json"), "null").unwrap();
-    let config = MempalaceConfig::new(Some(config_dir));
-    assert!(config.palace_path.contains(".mempalace/palace"));
+    let config = MempalaceConfig::new(Some(config_dir.clone()));
+    assert_eq!(config.resolved_palace_path(), config_dir.join("palace"));
 }
 
 #[test]
@@ -95,8 +95,8 @@ fn test_config_unreadable_file() {
     perms.set_mode(0o000);
     fs::set_permissions(&file_path, perms).unwrap();
 
-    let config = MempalaceConfig::new(Some(config_dir));
-    assert!(config.palace_path.contains(".mempalace/palace"));
+    let config = MempalaceConfig::new(Some(config_dir.clone()));
+    assert_eq!(config.resolved_palace_path(), config_dir.join("palace"));
 
     let mut perms = fs::metadata(&file_path).unwrap().permissions();
     perms.set_mode(0o644);

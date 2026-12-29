@@ -1,5 +1,8 @@
 use mempalace_rs::config::MempalaceConfig;
-use mempalace_rs::daemon::{Daemon, DaemonClient, DaemonConfig};
+use mempalace_rs::daemon::{
+    read_daemon_endpoint, read_daemon_token, start_http_queue, wait_for_job, Daemon, DaemonConfig,
+    DaemonHttpConfig, DaemonHttpHandle, DaemonJob,
+};
 use mempalace_rs::miner::{mine_project, MineOptions};
 use mempalace_rs::storage::Storage;
 use mempalace_rs::vector_storage::VectorStorage;
@@ -16,7 +19,7 @@ fn routed_fixture(
     std::fs::create_dir_all(&source_dir).unwrap();
     std::fs::write(
         source_dir.join("notes.rs"),
-        "fn notes() { /* local memory routing fixture with enough content to become a drawer and exercise the daemon worker path */ }",
+        "fn notes() { /* local memory routing fixture with enough content to become a drawer and exercise the daemon worker path through the authenticated queue */ }",
     )
     .unwrap();
 
@@ -26,29 +29,52 @@ fn routed_fixture(
     (config, palace_dir, source_dir)
 }
 
-async fn start_daemon(config: &MempalaceConfig, palace_dir: &std::path::Path) -> Daemon {
-    let daemon_config = DaemonConfig::new(palace_dir, &config.config_dir)
-        .with_interval(std::time::Duration::from_secs(60))
-        .with_lock_defer_backoff(std::time::Duration::from_millis(200));
-    let mut daemon = Daemon::new(daemon_config);
-    daemon.start().await.unwrap();
-    daemon
+fn queue_palace_path(config: &MempalaceConfig) -> std::path::PathBuf {
+    let raw = config.resolved_palace_path();
+    std::path::absolute(&raw).unwrap_or(raw)
+}
+
+fn queue_state_dir(config: &MempalaceConfig, palace_path: &std::path::Path) -> std::path::PathBuf {
+    Daemon::new(DaemonConfig::new(palace_path, &config.config_dir))
+        .state_dir()
+        .to_path_buf()
+}
+
+async fn start_queue(config: &MempalaceConfig) -> DaemonHttpHandle {
+    let palace_path = queue_palace_path(config);
+    let state_dir = queue_state_dir(config, &palace_path);
+    start_http_queue(DaemonHttpConfig {
+        palace_path,
+        state_dir,
+        port: 0,
+        config_dir: Some(config.config_dir.clone()),
+        lock_defer_backoff: Some(std::time::Duration::from_millis(200)),
+    })
+    .await
+    .expect("start authenticated daemon queue")
+}
+
+async fn list_jobs(state_dir: &std::path::Path) -> Vec<DaemonJob> {
+    let endpoint = read_daemon_endpoint(state_dir).unwrap();
+    let token = read_daemon_token(state_dir).unwrap();
+    let response = reqwest::Client::new()
+        .get(endpoint.url("/jobs"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let body: serde_json::Value = response.json().await.unwrap();
+    serde_json::from_value(body["jobs"].clone()).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_http_queue_requires_bearer_token() {
     let root = tempfile::tempdir().unwrap();
-    let (config, palace_dir, _source_dir) = routed_fixture(&root);
-    let mut daemon = start_daemon(&config, &palace_dir).await;
-    let endpoint: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(daemon.state_dir().join("endpoint.json")).unwrap(),
-    )
-    .unwrap();
-    let url = format!(
-        "http://{}:{}/jobs",
-        endpoint["host"].as_str().unwrap(),
-        endpoint["port"].as_u64().unwrap()
-    );
+    let (config, _palace_dir, _source_dir) = routed_fixture(&root);
+    let handle = start_queue(&config).await;
+    let endpoint = read_daemon_endpoint(&handle.state_dir).unwrap();
+    let url = endpoint.url("/jobs");
 
     let client = reqwest::Client::new();
     assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
@@ -63,16 +89,15 @@ async fn daemon_http_queue_requires_bearer_token() {
         401
     );
 
-    daemon.stop().await.unwrap();
+    handle.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefer_routing_submits_mine_to_authenticated_daemon_worker() {
     let root = tempfile::tempdir().unwrap();
-    let (config, palace_dir, source_dir) = routed_fixture(&root);
-    let storage_path = palace_dir.join("palace.db");
-    let storage = Storage::new(storage_path.to_str().unwrap()).unwrap();
-    let mut daemon = start_daemon(&config, &palace_dir).await;
+    let (config, _palace_dir, source_dir) = routed_fixture(&root);
+    let storage = Storage::open_for_config(&config).unwrap();
+    let handle = start_queue(&config).await;
 
     mine_project(
         source_dir.to_str().unwrap(),
@@ -86,8 +111,7 @@ async fn prefer_routing_submits_mine_to_authenticated_daemon_worker() {
     .await
     .unwrap();
 
-    let client = DaemonClient::connect(&config).await.unwrap();
-    let jobs = client.list_jobs(10).await.unwrap();
+    let jobs = list_jobs(&handle.state_dir).await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].kind, "mine");
     assert_eq!(jobs[0].state, "succeeded");
@@ -96,28 +120,23 @@ async fn prefer_routing_submits_mine_to_authenticated_daemon_worker() {
         "job did not complete through the daemon worker path"
     );
 
-    let vectors = VectorStorage::new(
-        config.config_dir.join("vectors.db"),
-        config.config_dir.join("vectors.usearch"),
-    )
-    .unwrap();
+    let vectors = VectorStorage::open_for_config(&config).unwrap();
     let memories = vectors.get_memories(Some("daemon-wing"), None, 10).unwrap();
     assert!(
         !memories.is_empty(),
         "daemon worker completed but no drawers were written"
     );
 
-    daemon.stop().await.unwrap();
+    handle.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_contention_defers_daemon_job_then_retries_after_release() {
     let root = tempfile::tempdir().unwrap();
-    let (config, palace_dir, source_dir) = routed_fixture(&root);
-    let storage_path = palace_dir.join("palace.db");
-    let storage = Storage::new(storage_path.to_str().unwrap()).unwrap();
-    let mut daemon = start_daemon(&config, &palace_dir).await;
-    let contention = try_acquire_write_lock(&config.config_dir).unwrap();
+    let (config, _palace_dir, source_dir) = routed_fixture(&root);
+    let storage = Storage::open_for_config(&config).unwrap();
+    let handle = start_queue(&config).await;
+    let contention = try_acquire_write_lock(&config).unwrap();
 
     let result = mine_project(
         source_dir.to_str().unwrap(),
@@ -134,12 +153,11 @@ async fn lock_contention_defers_daemon_job_then_retries_after_release() {
         "contended interactive mine should report the deferred job"
     );
 
-    let client = DaemonClient::connect(&config).await.unwrap();
-    let jobs = client.list_jobs(10).await.unwrap();
+    let jobs = list_jobs(&handle.state_dir).await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "queued");
     assert!(
-        mempalace_rs::daemon::job_deferred_by_lock(&jobs[0]),
+        mempalace_rs::write_routing::job_deferred_by_lock(&jobs[0]),
         "job was not marked with the upstream lock-deferral class: {:?}",
         jobs[0].error
     );
@@ -150,11 +168,17 @@ async fn lock_contention_defers_daemon_job_then_retries_after_release() {
     let job_id = jobs[0].id.clone();
 
     drop(contention);
-    let completed = client
-        .wait(&job_id, std::time::Duration::from_secs(10), false)
-        .await
-        .unwrap();
+    let endpoint = read_daemon_endpoint(&handle.state_dir).unwrap();
+    let token = read_daemon_token(&handle.state_dir).unwrap();
+    let completed = wait_for_job(
+        &endpoint,
+        &token,
+        &job_id,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
     assert_eq!(completed.state, "succeeded");
 
-    daemon.stop().await.unwrap();
+    handle.shutdown().await;
 }

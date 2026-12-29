@@ -1,245 +1,85 @@
-# MemPalace-rs Hooks
+# MemPalace-rs hooks
 
-Auto-save hooks for preventing memory loss during long sessions.
-
-## Overview
-
-Hooks allow MemPalace to automatically capture context at key moments:
-
-- **Pre-compact hook**: Runs before compression to save state
-- **Save hook**: Runs periodically during long sessions
-- **Exit hook**: Captures final context on shutdown
-
-## Available Hooks
-
-### Shell Integration
-
-Add to your `.bashrc` or `.zshrc`:
+This directory contains hook-related material for harness integrations. The canonical upstream-compatible runtime is the CLI command:
 
 ```bash
-# MemPalace auto-save hook
-export MEMPALACE_HOME="$HOME/.mempalace"
-
-# Auto-save before compression
-mempal_precompact() {
-    if command -v mempalace-rs &> /dev/null; then
-        echo "Auto-saving to MemPalace..."
-        mempalace-rs diary-write --agent shell --content "Pre-compress save: $(date)"
-    fi
-}
-
-# Periodic save during long sessions
-mempal_periodic_save() {
-    local session_duration=$(($(date +%s) - ${MEMPALACE_SESSION_START:-$(date +%s)}))
-    if [ $session_duration -gt 3600 ]; then  # > 1 hour
-        mempalace-rs diary-write --agent shell --content "Periodic save after ${session_duration}s"
-    fi
-}
-
-# Set session start time
-export MEMPALACE_SESSION_START=$(date +%s)
+mempalace hook run --hook <name> --harness <harness>
 ```
 
-### Pre-Compact Hook
+It reads one JSON payload from stdin and writes one JSON object to stdout. Malformed stdin is treated as `{}` for known hooks so harnesses receive valid JSON.
 
-Saves critical context before running compression:
+## Supported hooks and harnesses
+
+Hook names accepted by the Rust runtime:
+
+- `session-start`
+- `stop`
+- `session-end`
+- `precompact`
+
+Harness spellings accepted by the Rust runtime:
+
+- `claude-code` (or `claude`)
+- `codex`
+- `cursor`
+- `dsh`
+- `gemini`
+- `generic`
+
+Unknown hook names or harnesses exit nonzero before emitting contract JSON.
+
+## Actual runtime behavior
+
+The runtime is synchronous and local-only. It does not perform network or model work in stop-class hooks.
+
+- `session-start`: currently emits `{}`.
+- `session-end`: clears the per-session save marker and emits `{}`.
+- `precompact`: currently emits `{}`.
+- `stop`: reads `session_id`/`sessionId`, `transcript_path`/`transcriptPath`, and `stop_hook_active`/`stopHookActive` from either the payload root or a nested `payload` object. It counts human messages in Claude/Codex-style JSONL transcripts, excluding command messages. A checkpoint is due every 15 new human messages.
+
+When a checkpoint is due:
+
+- with the default `silent_save: true` hook setting, stdout contains a `systemMessage` such as `checkpoint due — N messages ready to weave into the palace`;
+- with `silent_save: false`, stdout contains a blocking harness decision and reason;
+- `MEMPALACE_HOOKS_AUTO_SAVE` or `hooks.auto_save` in `config.json` can disable checkpointing;
+- state markers are stored under `<config-dir>/hook_state/`.
+
+Important limitation: the current Rust hook runtime records checkpoint state and emits the harness response. It does **not** yet perform all upstream diary compression and transcript-mining side effects. Do not describe it as a complete automatic memory-ingestion pipeline.
+
+## Plugin installation surface
+
+The upstream-compatible plugin files live outside this top-level directory:
+
+- `.claude-plugin/hooks/` — Claude Code hook wrappers and `hooks.json`
+- `.codex-plugin/hooks/` — Codex hook wrappers
+- `hooks/cursor/` — opt-in Cursor installer and Cursor-specific documentation
+
+Those wrappers call `mempalace hook run` through `mempal_hook_run.sh`. The resolver uses, in order:
+
+1. `$MEMPAL_PYTHON` when it can import the Python upstream module,
+2. `mempalace` on `PATH`,
+3. `python3` or `python` when it can import the Python upstream module.
+
+This resolver behavior comes from the upstream Python packaging surface. In the Rust repository, installing the Rust binary as `mempalace`/`mempalace-rs` is the relevant path; Python fallback compatibility exists because the plugin files are byte-copied from upstream.
+
+The shared wrapper prints `{}` and exits zero when no runnable MemPalace is found, unless launched with `--on-missing=error`; the Codex wrapper uses that stricter mode.
+
+## Files in this top-level directory
+
+`mempal_precompact_hook.sh` and `mempal_save_hook.sh` are legacy development examples, not the canonical upstream plugin implementation. In particular, do not copy them into a harness expecting upstream behavior without reviewing them: the maintained integration path is the plugin wrapper plus `mempalace hook run` described above.
+
+## Manual smoke test
 
 ```bash
-#!/bin/bash
-# ~/.mempalace/hooks/precompact.sh
-
-# Save current working context
-CWD=$(pwd)
-GIT_BRANCH=$(git branch --show-current 2>/dev/null || echo "no-git")
-RECENT_FILES=$(find . -maxdepth 2 -type f -mtime -1 | head -20)
-
-# Write to diary
-cargo run --bin mempalace -- diary-write \
-    --agent precompact-hook \
-    --content "Pre-compress state: cwd=$CWD, branch=$GIT_BRANCH, recent_files=$RECENT_FILES"
-
-echo "Pre-compact state saved to MemPalace"
+printf '%s' '{"session_id":"manual","transcript_path":"","stop_hook_active":false}' \
+  | mempalace hook run --hook stop --harness claude-code
 ```
 
-### Save Hook
+Expected output is a JSON object, normally `{}` when no checkpoint is due.
 
-Periodic saves during long development sessions:
+## Security notes
 
-```bash
-#!/bin/bash
-# ~/.mempalace/hooks/save.sh
-
-SESSION_FILE="$HOME/.mempalace/.session_start"
-
-if [ -f "$SESSION_FILE" ]; then
-    SESSION_START=$(cat "$SESSION_FILE")
-    NOW=$(date +%s)
-    DURATION=$((NOW - SESSION_START))
-
-    # Save every hour
-    if [ $DURATION -gt 3600 ]; then
-        # Capture recent activity
-        LAST_CMD=$(history 1 | sed 's/^[ ]*[0-9]*[ ]*//')
-
-        cargo run --bin mempalace -- diary-write \
-            --agent save-hook \
-            --content "Periodic save: duration=${DURATION}s, last_cmd=$LAST_CMD"
-
-        # Reset session timer
-        echo $NOW > "$SESSION_FILE"
-    fi
-fi
-```
-
-## Installation
-
-### Automatic Setup
-
-```bash
-# Create hooks directory
-mkdir -p ~/.mempalace/hooks
-
-# Copy example hooks
-cp examples/hooks/* ~/.mempalace/hooks/
-chmod +x ~/.mempalace/hooks/*.sh
-
-# Add to shell
-if ! grep -q "mempalace" ~/.bashrc; then
-    echo 'source ~/.mempalace/hooks/shell_integration.sh' >> ~/.bashrc
-fi
-```
-
-### Manual Setup
-
-1. Copy hook scripts to `~/.mempalace/hooks/`
-2. Make them executable: `chmod +x ~/.mempalace/hooks/*.sh`
-3. Add to your shell's rc file (`.bashrc`, `.zshrc`, etc.)
-
-## Hook Triggers
-
-### IDE Integration
-
-**VS Code** (in `.vscode/settings.json`):
-
-```json
-{
-  "tasks": {
-    "version": "2.0.0",
-    "tasks": [
-      {
-        "label": "MemPalace Save",
-        "type": "shell",
-        "command": "~/.mempalace/hooks/save.sh",
-        "runOptions": {
-          "runOn": "folderOpen"
-        }
-      }
-    ]
-  }
-}
-```
-
-**IntelliJ/RustRover** (in `.idea/externalTools.xml`):
-
-```xml
-<tool name="MemPalace Save">
-  <exec>
-    <option name="COMMAND" value="$USER_HOME$/.mempalace/hooks/save.sh" />
-  </exec>
-</tool>
-```
-
-### Git Integration
-
-Pre-commit hook (in `.git/hooks/pre-commit`):
-
-```bash
-#!/bin/bash
-# Auto-save before commits
-if [ -x ~/.mempalace/hooks/save.sh ]; then
-    ~/.mempalace/hooks/save.sh
-fi
-```
-
-### tmux Integration
-
-In `.tmux.conf`:
-
-```bash
-# Save every 30 minutes in active tmux session
-set -g @plugin 'tmux-plugins/tmux-resurrect'
-
-# Periodic save hook
-set-hook -g client-active 'run-shell ~/.mempalace/hooks/save.sh'
-```
-
-## Custom Hooks
-
-Create your own hooks by adding scripts to `~/.mempalace/hooks/`:
-
-```bash
-#!/bin/bash
-# ~/.mempalace/hooks/my-custom-hook.sh
-
-# Your custom logic here
-echo "Running custom MemPalace hook..."
-
-# Example: Save on specific events
-case "$1" in
-    pre-build)
-        cargo run --bin mempalace -- diary-write \
-            --agent custom-hook \
-            --content "Pre-build state saved"
-        ;;
-    post-test)
-        TEST_RESULTS=$(cargo test 2>&1 | tail -5)
-        cargo run --bin mempalace -- diary-write \
-            --agent custom-hook \
-            --content "Test results: $TEST_RESULTS"
-        ;;
-esac
-```
-
-## Hook Environment Variables
-
-| Variable                  | Description                      |
-| ------------------------- | -------------------------------- |
-| `MEMPALACE_HOME`          | Path to MemPalace data directory |
-| `MEMPALACE_SESSION_START` | Unix timestamp of session start  |
-| `MEMPALACE_HOOK_TYPE`     | Type of hook being run           |
-| `MEMPALACE_QUIET`         | Suppress output if set           |
-
-## Troubleshooting
-
-### Hooks Not Running
-
-1. Check permissions: `chmod +x ~/.mempalace/hooks/*.sh`
-2. Verify path in shell rc file
-3. Source rc file: `source ~/.bashrc` or restart shell
-
-### Diary Entries Not Created
-
-1. Check MemPalace binary is in PATH
-2. Verify diary database: `ls ~/.mempalace/diary.db`
-3. Test manually: `cargo run -- diary-write --agent test --content "test"`
-
-### Session Timer Issues
-
-Reset session timer:
-
-```bash
-date +%s > ~/.mempalace/.session_start
-```
-
-## Security Notes
-
-- Hooks run with your user permissions
-- Be careful about what data you capture in hooks
-- Avoid logging sensitive information (passwords, keys)
-- Review hook scripts before running
-
-## Further Reading
-
-- [HOOKS_TUTORIAL.md](HOOKS_TUTORIAL.md) — Step-by-step hook creation guide
-- [MCP Setup](mcp_setup.md) — Using hooks with MCP server
-- [Examples](../examples/) — More integration examples
+- Hooks run with the invoking user's permissions.
+- Hook payloads can include transcript paths and session identifiers; do not log them unnecessarily.
+- Do not capture secrets, access tokens, or sensitive file contents in hook output.
+- Review harness plugin settings before enabling hooks in a repository you do not control.

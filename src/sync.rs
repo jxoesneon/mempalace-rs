@@ -5,12 +5,16 @@
 // No network or remote APIs are used; all work is done against the local
 // SQLite/usearch VectorStorage engine.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::vector_storage::{MemoryRecord, VectorStorage};
 
@@ -269,6 +273,285 @@ pub fn sync_palace_dirs(
     sync_palaces(&mut source, &mut dest, options)
 }
 
+/// Reason a drawer's `source_file` is classified as orphaned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanReason {
+    /// The referenced file no longer exists on disk.
+    MissingFile,
+    /// The referenced file exists, but matches a `.gitignore` rule under the project root.
+    GitIgnored,
+}
+
+impl std::fmt::Display for OrphanReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OrphanReason::MissingFile => write!(f, "missing"),
+            OrphanReason::GitIgnored => write!(f, "gitignored"),
+        }
+    }
+}
+
+/// A single drawer row flagged by orphan sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanEntry {
+    pub id: i64,
+    pub wing: String,
+    pub room: String,
+    pub source_file: String,
+    pub reason: OrphanReason,
+}
+
+/// Options controlling orphan-drawer pruning.
+#[derive(Debug, Clone)]
+pub struct OrphanSyncOptions {
+    /// Optional wing filter.
+    pub wing: Option<String>,
+    /// Optional project roots used to scope orphan checks and locate `.gitignore` files.
+    pub roots: Vec<PathBuf>,
+    /// When true (default), preview orphans without deleting rows.
+    pub dry_run: bool,
+}
+
+impl Default for OrphanSyncOptions {
+    fn default() -> Self {
+        Self {
+            wing: None,
+            roots: Vec::new(),
+            dry_run: true,
+        }
+    }
+}
+
+/// Summary of an orphan scan / prune pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrphanSyncReport {
+    pub scanned: usize,
+    pub orphans: Vec<OrphanEntry>,
+    pub deleted: usize,
+    pub dry_run: bool,
+    pub index_updated: bool,
+}
+
+fn normalize_path_str(path: &Path) -> String {
+    let raw = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn find_matching_root<'a>(file_path: &Path, roots: &'a [(PathBuf, String)]) -> Option<&'a PathBuf> {
+    let normalized_file = normalize_path_str(file_path);
+    roots.iter().find_map(|(root, norm_root)| {
+        let prefix = if norm_root.ends_with('/') {
+            norm_root.clone()
+        } else {
+            format!("{norm_root}/")
+        };
+        if normalized_file == *norm_root || normalized_file.starts_with(&prefix) {
+            Some(root)
+        } else {
+            None
+        }
+    })
+}
+
+fn build_gitignore_for_root(root: &Path) -> Option<Gitignore> {
+    let mut builder = GitignoreBuilder::new(root);
+    let mut added = false;
+    let gi_path = root.join(".gitignore");
+    if gi_path.is_file() {
+        builder.add(&gi_path);
+        added = true;
+    }
+    if !added {
+        return None;
+    }
+    builder.build().ok()
+}
+
+fn is_gitignored(
+    file_path: &Path,
+    root: &Path,
+    cache: &mut HashMap<PathBuf, Option<Gitignore>>,
+) -> bool {
+    let entry = cache
+        .entry(root.to_path_buf())
+        .or_insert_with(|| build_gitignore_for_root(root));
+    let Some(gi) = entry.as_ref() else {
+        return false;
+    };
+    let canonical_file = file_path
+        .canonicalize()
+        .unwrap_or_else(|_| file_path.to_path_buf());
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    gi.matched_path_or_any_parents(&canonical_file, canonical_file.is_dir())
+        .is_ignore()
+        && canonical_file.starts_with(&canonical_root)
+}
+
+/// Scan `db_path` for drawers whose `source_file` is missing or gitignored,
+/// and delete them (plus matching HNSW entries in `index_path`) when `dry_run` is false.
+///
+/// Opens SQLite without initializing the ONNX embedder.
+pub fn prune_orphans(
+    db_path: impl AsRef<Path>,
+    index_path: Option<&Path>,
+    options: &OrphanSyncOptions,
+) -> Result<OrphanSyncReport> {
+    let db_path = db_path.as_ref();
+    if !options.dry_run && options.wing.is_none() && options.roots.is_empty() {
+        return Err(anyhow!(
+            "--apply requires --wing or a project root directory"
+        ));
+    }
+    if !db_path.exists() {
+        return Err(anyhow!(
+            "No vector database found at {} (run `mempalace mine` first)",
+            db_path.display()
+        ));
+    }
+
+    let flags = if options.dry_run {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let mut conn = Connection::open_with_flags(db_path, flags)
+        .with_context(|| format!("Failed to open {}", db_path.display()))?;
+
+    let normalized_roots: Vec<(PathBuf, String)> = options
+        .roots
+        .iter()
+        .map(|r| {
+            let canon = r.canonicalize().unwrap_or_else(|_| r.clone());
+            let norm = normalize_path_str(&canon);
+            (canon, norm)
+        })
+        .collect();
+
+    let rows: Vec<(i64, String, String, String)> = if let Some(wing) = options.wing.as_deref() {
+        let mut stmt = conn.prepare(
+            "SELECT id, wing, room, source_file FROM memories \
+             WHERE source_file IS NOT NULL AND wing = ?1 ORDER BY id",
+        )?;
+        let mapped = stmt
+            .query_map(params![wing], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        mapped
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, wing, room, source_file FROM memories \
+             WHERE source_file IS NOT NULL ORDER BY id",
+        )?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        mapped
+    };
+
+    let mut report = OrphanSyncReport {
+        dry_run: options.dry_run,
+        ..OrphanSyncReport::default()
+    };
+    let mut gitignore_cache: HashMap<PathBuf, Option<Gitignore>> = HashMap::new();
+
+    for (id, wing, room, source_file) in rows {
+        let sf_path = Path::new(&source_file);
+        let matched_root = if normalized_roots.is_empty() {
+            None
+        } else {
+            let Some(root) = find_matching_root(sf_path, &normalized_roots) else {
+                continue;
+            };
+            Some(root)
+        };
+
+        report.scanned += 1;
+
+        if !sf_path.exists() {
+            report.orphans.push(OrphanEntry {
+                id,
+                wing,
+                room,
+                source_file,
+                reason: OrphanReason::MissingFile,
+            });
+            continue;
+        }
+
+        if let Some(root) = matched_root {
+            if is_gitignored(sf_path, root, &mut gitignore_cache) {
+                report.orphans.push(OrphanEntry {
+                    id,
+                    wing,
+                    room,
+                    source_file,
+                    reason: OrphanReason::GitIgnored,
+                });
+            }
+        }
+    }
+
+    if !options.dry_run && !report.orphans.is_empty() {
+        let tx = conn.transaction()?;
+        for entry in &report.orphans {
+            report.deleted +=
+                tx.execute("DELETE FROM memories WHERE id = ?1", params![entry.id])?;
+        }
+        tx.commit()?;
+
+        if let Some(idx_path) = index_path.filter(|p| p.exists()) {
+            if let Some(idx_str) = idx_path.to_str() {
+                let opts = IndexOptions {
+                    dimensions: 384,
+                    metric: MetricKind::Cos,
+                    quantization: ScalarKind::F32,
+                    connectivity: 16,
+                    expansion_add: 128,
+                    expansion_search: 64,
+                    ..Default::default()
+                };
+                let index =
+                    Index::new(&opts).map_err(|e| anyhow!("usearch index creation failed: {e}"))?;
+                index
+                    .load(idx_str)
+                    .map_err(|e| anyhow!("Failed to load usearch index {idx_str}: {e}"))?;
+                for entry in &report.orphans {
+                    let _ = index.remove(entry.id as u64);
+                }
+                index
+                    .save(idx_str)
+                    .map_err(|e| anyhow!("Failed to save usearch index {idx_str}: {e}"))?;
+                report.index_updated = true;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +800,88 @@ mod tests {
         assert_eq!(report.copied_to_dest, 0);
         assert_eq!(report.copied_to_source, 0);
         assert_eq!(report.dry_run, false);
+    }
+
+    #[test]
+    fn test_prune_orphans_dry_run_and_apply() {
+        let palace_dir = tempdir().unwrap();
+        let project_dir = tempdir().unwrap();
+        let db_path = palace_dir.path().join("vectors.db");
+
+        let live_file = project_dir.path().join("live.rs");
+        let missing_file = project_dir.path().join("deleted.rs");
+        let ignored_file = project_dir.path().join("ignored.log");
+        std::fs::write(&live_file, "fn main() {}").unwrap();
+        std::fs::write(&ignored_file, "noisy log").unwrap();
+        std::fs::write(project_dir.path().join(".gitignore"), "*.log\n").unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text_content TEXT NOT NULL,
+                wing TEXT NOT NULL,
+                room TEXT NOT NULL,
+                source_file TEXT,
+                valid_from INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (text_content, wing, room, source_file, valid_from) VALUES (?1, 'proj', 'r', ?2, 0)",
+            params!["live", live_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (text_content, wing, room, source_file, valid_from) VALUES (?1, 'proj', 'r', ?2, 0)",
+            params!["missing", missing_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (text_content, wing, room, source_file, valid_from) VALUES (?1, 'proj', 'r', ?2, 0)",
+            params!["ignored", ignored_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        drop(conn);
+
+        // --apply without --wing or --root must be rejected
+        let unsafe_opts = OrphanSyncOptions {
+            dry_run: false,
+            ..OrphanSyncOptions::default()
+        };
+        assert!(prune_orphans(&db_path, None, &unsafe_opts).is_err());
+
+        // Dry run reports both missing and gitignored without deleting
+        let dry_opts = OrphanSyncOptions {
+            wing: Some("proj".to_string()),
+            roots: vec![project_dir.path().to_path_buf()],
+            dry_run: true,
+        };
+        let dry_report = prune_orphans(&db_path, None, &dry_opts).unwrap();
+        assert_eq!(dry_report.scanned, 3);
+        assert_eq!(dry_report.orphans.len(), 2);
+        assert_eq!(dry_report.deleted, 0);
+        assert!(dry_report
+            .orphans
+            .iter()
+            .any(|o| o.reason == OrphanReason::MissingFile));
+        assert!(dry_report
+            .orphans
+            .iter()
+            .any(|o| o.reason == OrphanReason::GitIgnored));
+
+        // Apply removes the 2 orphans and preserves the live file
+        let apply_opts = OrphanSyncOptions {
+            dry_run: false,
+            ..dry_opts
+        };
+        let apply_report = prune_orphans(&db_path, None, &apply_opts).unwrap();
+        assert_eq!(apply_report.deleted, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 }

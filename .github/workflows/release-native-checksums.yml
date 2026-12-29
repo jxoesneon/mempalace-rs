@@ -1,0 +1,95 @@
+name: Release Native Checksums
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-native-checksums-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset_name: mempalace-rs-linux-x86_64
+            binary: mempalace-rs
+          - os: macos-latest
+            asset_name: mempalace-rs-macos-aarch64
+            binary: mempalace-rs
+          - os: windows-latest
+            asset_name: mempalace-rs-windows-x86_64.exe
+            binary: mempalace-rs.exe
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev ca-certificates
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin mempalace-rs
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp "target/release/${{ matrix.binary }}" "release-assets/${{ matrix.asset_name }}"
+          chmod +x "release-assets/${{ matrix.asset_name }}" 2>/dev/null || true
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-binary-${{ matrix.asset_name }}
+          path: release-assets/${{ matrix.asset_name }}
+          retention-days: 5
+
+  checksums:
+    name: Generate and publish SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-binary-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Write and verify checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum mempalace-rs-* > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload checksummed assets
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-assets-with-sha256sums
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Attach assets to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" release-assets/* --clobber

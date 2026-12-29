@@ -20,6 +20,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// Default prefix for backup archive names.
 pub const DEFAULT_BACKUP_PREFIX: &str = "palace-backup";
 
+/// Default maximum number of backup archives retained when pruning.
+pub const DEFAULT_MAX_BACKUPS: usize = 10;
+
 /// Default timestamp format used in backup names.
 pub const BACKUP_TIMESTAMP_FORMAT: &str = "%Y%m%d-%H%M%S-%9f";
 
@@ -239,8 +242,40 @@ fn write_zip(source_dir: &Path, zip_path: &Path) -> Result<(usize, u64)> {
     let mut files = 0;
     let mut bytes = 0;
 
-    for entry in WalkDir::new(source_dir).into_iter().filter_map(|e| e.ok()) {
+    let canonical_source = source_dir.canonicalize().ok();
+    let canonical_zip = zip_path.canonicalize().ok();
+    let zip_parent = zip_path.parent().and_then(|p| p.canonicalize().ok());
+    let skip_dir = match (&canonical_source, &zip_parent) {
+        (Some(src), Some(parent)) if parent.starts_with(src) && parent != src => Some(parent),
+        _ => None,
+    };
+
+    for entry in WalkDir::new(source_dir)
+        .into_iter()
+        .filter_entry(|e| {
+            let p = e.path();
+            if let Some(skip) = skip_dir {
+                if let Ok(cp) = p.canonicalize() {
+                    if cp.starts_with(skip) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(ref cz) = canonical_zip {
+                if let Ok(cp) = p.canonicalize() {
+                    if &cp == cz {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .filter_map(|e| e.ok())
+    {
         let path = entry.path();
+        if path == zip_path {
+            continue;
+        }
         let relative = path.strip_prefix(source_dir).unwrap_or(path);
         if relative.as_os_str().is_empty() {
             continue;
@@ -716,5 +751,21 @@ mod tests {
 
         let result = extract_zip(&backup_path, &restore);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_create_backup_skips_nested_backup_dir() {
+        let palace = tempdir().unwrap();
+        write_test_palace(palace.path());
+        let nested_backups = palace.path().join("backups");
+
+        let report1 = create_backup(palace.path(), &nested_backups, None).unwrap();
+        assert_eq!(report1.files, 8);
+
+        let report2 = create_backup(palace.path(), &nested_backups, None).unwrap();
+        assert_eq!(
+            report2.files, 8,
+            "nested backup directory must not be archived recursively"
+        );
     }
 }

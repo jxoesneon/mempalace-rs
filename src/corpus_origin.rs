@@ -86,6 +86,8 @@ const AI_UNAMBIGUOUS_TERMS: &[&str] = &[
     "GPT-3",
     "GPT-5",
     "OpenAI",
+    "OpenAI Codex",
+    "Codex CLI",
     "gpt-4o",
     "gpt-4-turbo",
     "o1-preview",
@@ -93,7 +95,10 @@ const AI_UNAMBIGUOUS_TERMS: &[&str] = &[
     // Google-specific
     "gemini-pro",
     "gemini-1.5",
+    "gemini-cli",
     "Google AI",
+    // IDE / agent tools
+    "Continue.dev",
     // Meta / others
     "Mixtral",
     "Cohere",
@@ -595,6 +600,8 @@ fn guess_platform(text: &str) -> String {
             &[
                 "chatgpt",
                 "openai",
+                "codex cli",
+                "openai codex",
                 "gpt-4",
                 "gpt-3",
                 "gpt-5",
@@ -604,7 +611,14 @@ fn guess_platform(text: &str) -> String {
         ),
         (
             "Gemini (Google)",
-            &["gemini", "gemini-pro", "gemini-1.5", "google ai", "bard"][..],
+            &[
+                "gemini",
+                "gemini-pro",
+                "gemini-1.5",
+                "gemini-cli",
+                "google ai",
+                "bard",
+            ][..],
         ),
     ] {
         let mut count = 0usize;

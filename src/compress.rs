@@ -64,21 +64,7 @@ struct DrawerRevision<'a> {
 /// `--palace` value may be either that directory or a SQLite file inside it,
 /// so a file-like path contributes its parent instead.
 pub fn revision_root(config: &MempalaceConfig) -> PathBuf {
-    let raw = Path::new(&config.palace_path);
-    let looks_like_file = raw.extension().is_some_and(|ext| {
-        matches!(
-            ext.to_string_lossy().to_ascii_lowercase().as_str(),
-            "db" | "sqlite" | "sqlite3"
-        )
-    });
-    if looks_like_file {
-        raw.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| config.config_dir.clone())
-    } else {
-        raw.to_path_buf()
-    }
+    config.palace_dir()
 }
 
 pub fn revisions_path(config: &MempalaceConfig) -> PathBuf {
@@ -230,11 +216,9 @@ fn load_dialect(
 
     match selected {
         Some(path) if path.is_file() => Ok((Dialect::from_config(&path)?, Some(path))),
-        Some(path) => Err(anyhow!(
-            "entity config is not a regular file: {}",
-            path.display()
-        )),
-        None => Ok((Dialect::default(), None)),
+        // Upstream checks `isfile` even for an explicit --config and silently
+        // uses the default dialect when the path is missing or non-regular.
+        Some(_) | None => Ok((Dialect::default(), None)),
     }
 }
 
@@ -257,16 +241,8 @@ fn is_already_compressed(text: &str) -> bool {
 
 fn replace_index_vector(vs: &VectorStorage, id: i64, compressed: &str) -> Result<()> {
     let vector = vs.embed_single(compressed)?;
-    let _ = vs.index.remove(id as u64);
-    if vs.index.size() + 1 > vs.index.capacity() {
-        let needed = vs.index.size() + 1;
-        vs.index
-            .reserve((needed * 2).max(64))
-            .map_err(|e| anyhow!("usearch reserve failed: {e}"))?;
-    }
-    vs.index
-        .add(id as u64, &vector)
-        .map_err(|e| anyhow!("usearch add failed while replacing compressed vector: {e}"))?;
+    vs.upsert_vector(id as u64, &vector)
+        .map_err(|e| anyhow!("vector backend replace failed while compressing drawer: {e}"))?;
     Ok(())
 }
 
@@ -280,11 +256,21 @@ pub fn compress_drawers(
     config: &MempalaceConfig,
     options: CompressOptions,
 ) -> Result<CompressReport> {
-    let vs = VectorStorage::new(
-        config.config_dir.join("vectors.db"),
-        config.config_dir.join("vectors.usearch"),
-    )?;
-    let records = vs.get_memories(options.wing.as_deref(), None, usize::MAX)?;
+    // Compression rewrites canonical drawer bytes, unlike upstream's separate
+    // AAAK collection, so non-dry runs participate in the palace writer lock
+    // used by mining before opening storage for any schema mutation or read.
+    let _write_lock = if options.dry_run {
+        None
+    } else {
+        Some(crate::write_routing::try_acquire_write_lock(config)?)
+    };
+    let vs = VectorStorage::open_for_config(config)?;
+    // Match upstream's bounded batches rather than relying on get_memories'
+    // defensive 10,000-row cap; compression must visit every drawer.
+    let mut records = Vec::new();
+    for chunk in vs.get_memories_chunked(options.wing.as_deref(), None, 500) {
+        records.extend(chunk?);
+    }
     let (dialect, entity_config) = load_dialect(config, options.config_path.as_deref())?;
 
     if let Some(path) = entity_config {
@@ -347,7 +333,7 @@ pub fn compress_drawers(
     }
 
     if !options.dry_run && report.compressed > 0 {
-        vs.save_index(config.config_dir.join("vectors.usearch"))?;
+        vs.save_index_for_config(config)?;
     }
 
     println!(

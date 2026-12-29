@@ -1,6 +1,6 @@
 [package]
 name = "mempalace-rs"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "High-performance, local AI memory with AAAK v3.2 protocol and temporal Knowledge Graph"
 license = "MIT"
@@ -31,13 +31,13 @@ rand = "0.10"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 # chromadb = "2.3.0"  # Replaced by pure-Rust usearch + fastembed
 tokio = { version = "1.53.2", features = ["full"] }
-mcp_rs = { version = "0.1.0" }
+rmcp = { version = "3.10.0", features = ["server", "transport-io"] }
 futures = "0.3.34"
 walkdir = "2.5.0"
 regex = "1.13.1"
 chrono = "0.4.45"
 symspell = "0.5.2"
-reqwest = { version = "0.13.5", features = ["json"] }
+reqwest = { version = "0.13.5", features = ["json", "query"] }
 rayon = "1.12.0"
 dialoguer = "0.12.0"
 tempfile = "3.27.0"
@@ -51,12 +51,27 @@ usearch = "2.26.3"
 ignore = "0.4.33"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
-zip = "8.6.0"
+zip = "9.10.0"
 quick-xml = "0.42.0"
 csv = "1.4.0"
 encoding_rs = "0.8.42"
-serde_yml = "0.0.12"
+yaml_serde = "0.10.7"
 toml = "1.1.3"
+axum = { version = "0.8.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26.2" }
+rcgen = { version = "0.14.0" }
+hyper = { version = "1.7.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.16", features = ["tokio", "server-auto", "service"] }
+tower-service = { version = "0.3.3" }
+
+# Optional external vector-service clients. These are never part of the
+# offline-first default build.
+postgres = { version = "0.19.14", optional = true }
+
+[features]
+default = []
+qdrant = []
+pgvector = ["dep:postgres"]
 
 [[bin]]
 name = "update-benchmarks"
@@ -71,9 +86,28 @@ tempfile = "3.27.0"
 name = "benchmarks"
 harness = false
 
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [[bin]]
 name = "download-model"
 path = "src/bin/download_model.rs"
+
+[[bin]]
+name = "mempalace-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "mempalace"
+path = "src/main.rs"
+
+[[bin]]
+name = "mempalace-mcp"
+path = "src/bin/mempalace_mcp.rs"
+
+[[bin]]
+name = "mempalace-light-mcp"
+path = "src/bin/mempalace_light_mcp.rs"
 
 # NOTE: the former [patch.crates-io] core2 workaround was removed —
 # bitstream-io 4.10.0 replaced core2 with no_std_io2, so the yanked
