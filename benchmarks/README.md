@@ -15,10 +15,10 @@ cargo bench
 <!-- BENCH_TABLE_START -->
 | Operation          | Throughput        | Latency |
 |--------------------|-------------------|---------|
-| AAAK Compression   | ~5679 ops/sec     | 176 µs  |
-| Entity Detection   | ~324622 ops/sec   | 3 µs    |
-| Token Counting     | ~4517663 ops/sec  | 221 ns  |
-| Compression Stats  | ~1919600 ops/sec  | 521 ns  |
+| AAAK Compression   | ~7729 ops/sec     | 129 µs  |
+| Entity Detection   | ~423492 ops/sec   | 2 µs    |
+| Token Counting     | ~6788222 ops/sec  | 147 ns  |
+| Compression Stats  | ~2502359 ops/sec  | 400 ns  |
 <!-- BENCH_TABLE_END -->
 
 **Binary Size**: 7.9 MB (release build)
@@ -32,10 +32,10 @@ RULER, StructMemEval, BABILong, and BEAM are local synthetic regression suites. 
 <!-- GOLD_STANDARD_START -->
 | Benchmark | Score | Metric | Latency |
 |-----------|-------|--------|---------|
-| **RULER     ** | 1.000 | nDCG       | 156.0 ms |
-| **STRUCTMEM ** | 1.000 | Structural | 38.0 ms |
-| **BABILONG  ** | 1.000 | Reasoning  | 59.0 ms |
-| **BEAM      ** | 1.000 | Nugget     | 26.0 ms |
+| **RULER     ** | 1.000 | nDCG       | 116.0 ms |
+| **STRUCTMEM ** | 1.000 | Structural | 37.0 ms |
+| **BABILONG  ** | 1.000 | Reasoning  | 42.0 ms |
+| **BEAM      ** | 1.000 | Nugget     | 23.0 ms |
 <!-- GOLD_STANDARD_END -->
 
 The perfect scores above are synthetic smoke-test results, not evidence of full-dataset memory accuracy.
