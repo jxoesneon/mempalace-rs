@@ -1540,7 +1540,6 @@ fn daemon_http_config(
         state_dir: daemon_probe.state_dir().to_path_buf(),
         port,
         config_dir: Some(config.config_dir.clone()),
-        lock_defer_backoff: None,
     }
 }
 

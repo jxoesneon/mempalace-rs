@@ -16,7 +16,6 @@ async fn daemon_job_submit_wait_roundtrip_acceptance() {
         state_dir: state_dir.clone(),
         port: 0,
         config_dir: Some(tempdir.path().join("config")),
-        lock_defer_backoff: None,
     })
     .await
     .expect("start daemon queue");

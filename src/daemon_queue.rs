@@ -457,7 +457,6 @@ struct DaemonHttpState {
     shutdown_notify: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
     config_dir: Option<PathBuf>,
-    lock_defer_backoff: Duration,
 }
 
 fn constant_time_token_eq(left: &str, right: &str) -> bool {
@@ -623,6 +622,20 @@ async fn execute_daemon_job(
     crate::service::execute_job(kind, payload, palace_path, config_dir).await
 }
 
+/// Seconds a lock-refused job cools off before the worker re-claims it.
+///
+/// Mirrors upstream `LOCK_DEFER_BACKOFF_SECONDS`: positive finite values are
+/// honored, while missing, malformed, zero, negative, or non-finite values use
+/// the 60-second default so an operator typo cannot spin or strand the queue.
+fn lock_defer_backoff() -> Duration {
+    std::env::var("MEMPALACE_DAEMON_LOCK_BACKOFF_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .and_then(|value| Duration::try_from_secs_f64(value).ok())
+        .unwrap_or(DEFAULT_LOCK_DEFER_BACKOFF)
+}
+
 async fn daemon_worker(state: DaemonHttpState) {
     let _ = state.store.recover_running();
     let retention_days = std::env::var("MEMPALACE_DAEMON_RETENTION_DAYS")
@@ -683,7 +696,7 @@ async fn daemon_worker(state: DaemonHttpState) {
             ) {
                 tracing::error!("daemon queue lock deferral failed for {}: {}", job.id, err);
             } else {
-                deferred_until.insert(job.id.clone(), Instant::now() + state.lock_defer_backoff);
+                deferred_until.insert(job.id.clone(), Instant::now() + lock_defer_backoff());
             }
             *state.active_job.lock().expect("active job mutex poisoned") = None;
             continue;
@@ -716,8 +729,6 @@ pub struct DaemonHttpConfig {
     /// Optional MemPalace config directory used to construct job runtimes.
     /// CLI wiring always supplies it; tests may use an isolated directory.
     pub config_dir: Option<PathBuf>,
-    /// Optional override for upstream's deferred-lock retry cooldown.
-    pub lock_defer_backoff: Option<Duration>,
 }
 
 /// A running in-process daemon queue listener. Tests use this same server
@@ -767,14 +778,6 @@ fn build_state(config: &DaemonHttpConfig, token: String) -> Result<DaemonHttpSta
         shutdown_notify: Arc::new(Notify::new()),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         config_dir: config.config_dir.clone(),
-        lock_defer_backoff: config.lock_defer_backoff.unwrap_or_else(|| {
-            std::env::var("MEMPALACE_DAEMON_LOCK_BACKOFF_SECONDS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|value| *value > 0)
-                .map(Duration::from_secs)
-                .unwrap_or(DEFAULT_LOCK_DEFER_BACKOFF)
-        }),
     })
 }
 

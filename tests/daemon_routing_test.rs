@@ -41,6 +41,7 @@ fn queue_state_dir(config: &MempalaceConfig, palace_path: &std::path::Path) -> s
 }
 
 async fn start_queue(config: &MempalaceConfig) -> DaemonHttpHandle {
+    std::env::set_var("MEMPALACE_DAEMON_LOCK_BACKOFF_SECONDS", "0.2");
     let palace_path = queue_palace_path(config);
     let state_dir = queue_state_dir(config, &palace_path);
     start_http_queue(DaemonHttpConfig {
@@ -48,7 +49,6 @@ async fn start_queue(config: &MempalaceConfig) -> DaemonHttpHandle {
         state_dir,
         port: 0,
         config_dir: Some(config.config_dir.clone()),
-        lock_defer_backoff: Some(std::time::Duration::from_millis(200)),
     })
     .await
     .expect("start authenticated daemon queue")
