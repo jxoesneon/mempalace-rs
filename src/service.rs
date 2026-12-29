@@ -556,14 +556,16 @@ fn payload_usize(payload: &Value, key: &str) -> Option<usize> {
 }
 
 fn daemon_mine_lock_failure(error: &anyhow::Error) -> Value {
+    // Keep the service result shape aligned with upstream
+    // `mempalace/service.py::run_mine`: the machine class is top-level and
+    // `error` remains the human message. The queue worker translates it into
+    // the stored structured error object when deferring.
     json!({
         "success": false,
         "exit_code": 1,
         "kind": "mine",
-        "error": {
-            "error_class": crate::write_routing::LOCK_REFUSAL_ERROR_CLASS,
-            "message": error.to_string(),
-        },
+        "error": error.to_string(),
+        "error_class": crate::write_routing::LOCK_REFUSAL_ERROR_CLASS,
     })
 }
 

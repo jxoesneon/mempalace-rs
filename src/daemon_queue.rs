@@ -681,13 +681,23 @@ async fn daemon_worker(state: DaemonHttpState) {
         .await;
         let success = result["success"].as_bool().unwrap_or(false);
         let error_value = result.get("error");
-        let error_class = error_value
-            .and_then(|error| error.get("error_class"))
-            .and_then(Value::as_str);
+        let error_class = result
+            .get("error_class")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                error_value
+                    .and_then(|error| error.get("error_class"))
+                    .and_then(Value::as_str)
+            });
         if !success && error_class == Some(crate::write_routing::LOCK_REFUSAL_ERROR_CLASS) {
             let message = error_value
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
+                .and_then(|error| {
+                    if error.is_string() {
+                        error.as_str()
+                    } else {
+                        error.get("message").and_then(Value::as_str)
+                    }
+                })
                 .unwrap_or("palace write lock is held by another process");
             if let Err(err) = state.store.defer(
                 &job.id,
