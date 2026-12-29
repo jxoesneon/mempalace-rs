@@ -9,8 +9,24 @@ use mempalace_rs::storage::Storage;
 use mempalace_rs::vector_storage::VectorStorage;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn bin_path() -> PathBuf {
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_mempalace-rs") {
+        return PathBuf::from(path);
+    }
+    let mut path = std::env::current_exe().unwrap();
+    path.pop();
+    path.pop();
+    path.push(if cfg!(windows) {
+        "mempalace-rs.exe"
+    } else {
+        "mempalace-rs"
+    });
+    path
+}
 
 fn config_for(root: &Path) -> MempalaceConfig {
     let config_dir = root.join("config");
@@ -196,6 +212,33 @@ fn palace_set_embedder_is_deterministic_and_requires_force_for_model_swaps() {
     let temp = tempfile::tempdir().unwrap();
     let config = config_for(temp.path());
 
+    let home = temp.path().join("home");
+    let palace = temp.path().join("cli-palace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&palace).unwrap();
+    let cli_output = Command::new(bin_path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("MEMPALACE_TEST_MODE")
+        .env_remove("MEMPALACE_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .arg("--palace")
+        .arg(&palace)
+        .args(["palace", "set-embedder", "--model", "minilm"])
+        .output()
+        .expect("failed to execute mempalace-rs palace set-embedder");
+    assert!(
+        cli_output.status.success(),
+        "CLI set-embedder failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_output.stdout),
+        String::from_utf8_lossy(&cli_output.stderr)
+    );
+    let cli_conn = Connection::open(palace.join("vectors.db")).unwrap();
+    assert_eq!(
+        read_palace_embedder_identity(&cli_conn).unwrap(),
+        Some(EmbedderIdentity::new("minilm", 384))
+    );
+
     let (old, new) = set_palace_embedder_identity(&config, Some("minilm"), false).unwrap();
     assert!(old.is_none());
     assert_eq!(new, EmbedderIdentity::new("minilm", 384));
@@ -222,5 +265,5 @@ fn embeddinggemma_identity_resolves_mrl_width_without_model_download() {
 
     config.embedding_dimensions = 1024;
     let err = mempalace_rs::embedder::configured_embedder_identity(&config).unwrap_err();
-    assert!(err.to_string().contains("at most 768"));
+    assert!(err.to_string().contains("384-dimensional Matryoshka width"));
 }

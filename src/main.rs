@@ -2923,6 +2923,9 @@ async fn run_app(cli: Cli) -> Result<()> {
                     model.as_deref(),
                     force,
                 )?;
+                let changed_model = old
+                    .as_ref()
+                    .is_some_and(|old| old.model_name != new.model_name);
                 match old {
                     Some(old) => println!(
                         "Palace embedder updated: '{}' (dim={}) -> '{}' (dim={})",
@@ -2932,6 +2935,11 @@ async fn run_app(cli: Cli) -> Result<()> {
                         "Palace embedder recorded: '{}' (dim={})",
                         new.model_name, new.dimensions
                     ),
+                }
+                if changed_model {
+                    println!(
+                        "Warning: existing vectors were not re-embedded. Configure the matching active embedder, then run `mempalace repair rebuild-index` before vector search."
+                    );
                 }
                 if new.dimensions == 0 {
                     println!(

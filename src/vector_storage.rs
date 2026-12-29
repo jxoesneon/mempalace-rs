@@ -413,12 +413,26 @@ impl VectorStorage {
             embedding_dimensions: dimensions,
         };
 
-        // Round 5 Fix: Watchdog - Auto-heal if index is empty but DB is not
+        // Round 5 Fix: Watchdog - Auto-heal if index is empty but DB is not.
+        // A legacy populated palace whose embedder identity is still unknown must
+        // not be re-embedded implicitly: guessing the wrong model would corrupt
+        // every vector while appearing to succeed. The operator first resolves
+        // identity with `palace set-embedder`, then repair/rebuild can run.
         if vs.vector_len().unwrap_or(1) == 0 {
             if let Ok(count) = vs.memory_count() {
                 if count > 0 {
-                    info!("Watchdog: Index is empty but DB has {count} records. Triggering hot-repair...");
-                    let _ = vs.auto_repair();
+                    let identity_known = crate::embedder::read_palace_embedder_identity(&vs.db)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if identity_known {
+                        info!("Watchdog: Index is empty but DB has {count} records. Triggering hot-repair...");
+                        let _ = vs.auto_repair();
+                    } else {
+                        tracing::warn!(
+                            "Watchdog: index is empty but DB has {count} records and no recorded embedder identity; skipping automatic re-embed. Run `mempalace palace set-embedder --model <name>` before rebuilding."
+                        );
+                    }
                 }
             }
         }

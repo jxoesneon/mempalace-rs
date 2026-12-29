@@ -3,10 +3,12 @@
 //! The local-first default remains MiniLM through fastembed. OpenAI-compatible
 //! HTTP embedding is strictly opt-in through configuration; resolving settings
 //! never performs network I/O. GPU execution providers are optional upstream
-//! acceleration hooks: this crate currently keeps the safe CPU/default ONNX
-//! runtime path because fastembed's accelerator provider types are not part of
-//! its stable public dependency surface. `embedding_threads` is wired locally,
-//! and unsupported accelerator requests do not change the vector identity.
+//! acceleration hooks: fastembed/ort expose CUDA, CoreML, and DirectML provider
+//! types, but those require platform-specific ONNX Runtime deployments that are
+//! not verified by this crate's CI. The operational runtime therefore keeps the
+//! deterministic CPU/default ONNX path; `embedding_device` remains parsed
+//! configuration for a future validated opt-in, while `embedding_threads` is
+//! wired locally. Accelerator requests never change the vector identity.
 
 use anyhow::{anyhow, Context, Result};
 use fastembed::{EmbeddingModel, TextEmbedding};
@@ -43,7 +45,10 @@ pub fn canonical_embedding_model_name(name: &str) -> String {
     let normalized = name.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "minilm" | "allminilml6v2" | "all-minilm-l6-v2" => "minilm".into(),
-        "embeddinggemma" | "embeddinggemma300m" => "embeddinggemma".into(),
+        "embeddinggemma"
+        | "embeddinggemma300m"
+        | "embeddinggemma300mq4"
+        | "embeddinggemma300mq" => "embeddinggemma".into(),
         "openai" | "openai-compat" | "openai_compat" => "openai-compat".into(),
         other => other.into(),
     }
@@ -64,12 +69,13 @@ pub fn fastembed_output_dimensions(
     if configured_dimensions == 0 {
         return Err(anyhow!("embedding dimensions must be positive"));
     }
-    if matches!(model, EmbeddingModel::EmbeddingGemma300M) {
-        if configured_dimensions <= native_dimensions {
+    if is_embeddinggemma_model(model) {
+        if configured_dimensions == crate::config::DEFAULT_EMBEDDING_DIMENSIONS {
             return Ok(configured_dimensions);
         }
         return Err(anyhow!(
-            "Embedding dimension mismatch: embeddinggemma produces at most {native_dimensions} dimensions, but configuration requests {configured_dimensions}"
+            "Embedding dimension mismatch: embeddinggemma is upstream-compatible only at its {}-dimensional Matryoshka width (native width {native_dimensions}), but configuration requests {configured_dimensions}",
+            crate::config::DEFAULT_EMBEDDING_DIMENSIONS
         ));
     }
     if configured_dimensions != native_dimensions {
@@ -78,6 +84,15 @@ pub fn fastembed_output_dimensions(
         ));
     }
     Ok(native_dimensions)
+}
+
+fn is_embeddinggemma_model(model: &EmbeddingModel) -> bool {
+    matches!(
+        model,
+        EmbeddingModel::EmbeddingGemma300M
+            | EmbeddingModel::EmbeddingGemma300MQ4
+            | EmbeddingModel::EmbeddingGemma300MQ
+    )
 }
 
 /// Local fastembed adapter exposing the object-safe embedding contract used by
@@ -246,6 +261,17 @@ pub fn validate_embedder_model_name(model: &str) -> Result<String> {
 }
 
 fn memory_row_count(conn: &Connection) -> Result<u64> {
+    let has_memories_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .context("failed to inspect memories table while checking embedder identity")?;
+    if !has_memories_table {
+        return Ok(0);
+    }
     conn.query_row("SELECT COUNT(*) FROM memories", [], |row| {
         row.get::<_, i64>(0)
     })
@@ -350,6 +376,14 @@ pub fn validate_or_record_palace_embedder_identity(
             current.model_name
         ));
     }
+    if stored.dimensions == 0 {
+        write_palace_embedder_identity(conn, current)?;
+        tracing::info!(
+            "recorded '{}' embedder dimensions ({}) in palace metadata",
+            current.model_name,
+            current.dimensions
+        );
+    }
     Ok(())
 }
 
@@ -431,12 +465,15 @@ mod tests {
 
     #[test]
     fn embeddinggemma_mrl_width_is_adapted_not_rejected() {
-        let dims =
-            fastembed_output_dimensions(&EmbeddingModel::EmbeddingGemma300M, 768, 384).unwrap();
-        assert_eq!(dims, 384);
-        assert!(
-            fastembed_output_dimensions(&EmbeddingModel::EmbeddingGemma300M, 768, 1024).is_err()
-        );
+        for model in [
+            EmbeddingModel::EmbeddingGemma300M,
+            EmbeddingModel::EmbeddingGemma300MQ4,
+            EmbeddingModel::EmbeddingGemma300MQ,
+        ] {
+            let dims = fastembed_output_dimensions(&model, 768, 384).unwrap();
+            assert_eq!(dims, 384);
+            assert!(fastembed_output_dimensions(&model, 768, 1024).is_err());
+        }
     }
 
     #[test]
@@ -467,5 +504,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("model mismatch"));
+    }
+
+    #[test]
+    fn zero_recorded_dimension_is_filled_only_for_the_same_model() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE palace_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE memories (id INTEGER PRIMARY KEY, text_content TEXT);",
+        )
+        .unwrap();
+        write_palace_embedder_identity(&conn, &EmbedderIdentity::new("openai-compat", 0)).unwrap();
+        validate_or_record_palace_embedder_identity(
+            &conn,
+            &EmbedderIdentity::new("openai-compat", 4),
+        )
+        .unwrap();
+        assert_eq!(
+            read_palace_embedder_identity(&conn).unwrap(),
+            Some(EmbedderIdentity::new("openai-compat", 4))
+        );
     }
 }

@@ -6,7 +6,6 @@
 //! `Embedder` trait.
 
 use anyhow::{Context, Result};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 /// Something that can turn text into a vector.
@@ -292,54 +291,8 @@ pub fn validate_palace_embedder_meta(
     model: &str,
     dimensions: usize,
 ) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS palace_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );",
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
-        rusqlite::params![model],
-    )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO palace_meta (key, value) VALUES ('dimensions', ?1)",
-        rusqlite::params![dimensions.to_string()],
-    )?;
-
-    let stored_dimensions: Option<String> = conn
-        .query_row(
-            "SELECT value FROM palace_meta WHERE key = 'dimensions'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(value) = stored_dimensions {
-        let recorded = value.parse::<usize>().map_err(|_| {
-            anyhow::anyhow!("Palace metadata has invalid embedding dimensions '{value}'")
-        })?;
-        if recorded != dimensions {
-            anyhow::bail!(
-                "Embedding dimension mismatch: palace recorded {recorded}, active embedder produces {dimensions}. Rebuild the palace index before changing embedding models."
-            );
-        }
-    }
-
-    let stored_model: Option<String> = conn
-        .query_row(
-            "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(recorded) = stored_model {
-        if recorded != model {
-            anyhow::bail!(
-                "Embedding model mismatch: palace recorded '{recorded}', active embedder is '{model}'. Rebuild the palace index before changing embedding models."
-            );
-        }
-    }
-    Ok(())
+    let identity = crate::embedder::EmbedderIdentity::new(model, dimensions);
+    crate::embedder::validate_or_record_palace_embedder_identity(conn, &identity)
 }
 
 /// Set the active embedder model for the palace.
