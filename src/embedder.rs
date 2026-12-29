@@ -359,11 +359,15 @@ pub fn validate_or_record_palace_embedder_identity(
             "active embedder identity is incomplete; refusing to open vector storage"
         ));
     }
+    let current = EmbedderIdentity::new(
+        canonical_embedding_model_name(&current.model_name),
+        current.dimensions,
+    );
     ensure_palace_meta_table(conn)?;
 
     let Some(stored) = read_palace_embedder_identity(conn)? else {
         if memory_row_count(conn)? == 0 {
-            write_palace_embedder_identity(conn, current)?;
+            write_palace_embedder_identity(conn, &current)?;
         } else {
             tracing::warn!(
                 "palace has vectors but no recorded embedder identity; assuming current model '{}'. Run `mempalace palace set-embedder --model <name>` to record it.",
@@ -389,7 +393,7 @@ pub fn validate_or_record_palace_embedder_identity(
         ));
     }
     if stored.dimensions == 0 {
-        write_palace_embedder_identity(conn, current)?;
+        write_palace_embedder_identity(conn, &current)?;
         tracing::info!(
             "recorded '{}' embedder dimensions ({}) in palace metadata",
             current.model_name,

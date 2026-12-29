@@ -494,7 +494,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(model, "AllMiniLML6V2");
+        assert_eq!(model, "minilm");
     }
 
     #[test]
