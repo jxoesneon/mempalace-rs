@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use mempalace_rs::media::{
@@ -525,6 +526,57 @@ impl MediaEmbedder for WrongQueryShapeEmbedder {
     fn embed_code_query(&self, _query: &str) -> Result<Vec<f32>> {
         Ok(vec![1.0, 0.0])
     }
+}
+
+struct FakeTextEmbedder;
+
+impl mempalace_rs::embedding::Embedder for FakeTextEmbedder {
+    fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+        Ok(unit_vector(512))
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|_| unit_vector(512)).collect())
+    }
+
+    fn dimensions(&self) -> usize {
+        512
+    }
+}
+
+#[test]
+fn clip_adapter_exposes_shared_text_shape_without_initializing_vision_model() {
+    let clip = mempalace_rs::media_ingest::ClipMediaEmbedder::new(Arc::new(FakeTextEmbedder));
+    assert_eq!(clip.dimension(), 512);
+    assert_eq!(clip.modalities(), "text+vision");
+    assert!(clip.identity().contains("clip-vit-b-32"));
+    assert_eq!(clip.embed_query("needle").unwrap().len(), 512);
+    assert_eq!(clip.embed_code_query("needle").unwrap().len(), 512);
+    let err = clip
+        .embed_media(Path::new("audio.wav"), MediaType::Audio)
+        .unwrap_err();
+    assert!(err.to_string().contains("images only"));
+}
+
+#[test]
+fn production_media_embedder_is_none_for_non_clip_or_mismatched_dimensions() {
+    let temp = tempdir().unwrap();
+    let config = mempalace_rs::config::MempalaceConfig::new(Some(temp.path().join("cfg")));
+    assert!(
+        mempalace_rs::media_ingest::production_media_embedder(&config)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut clip_config =
+        mempalace_rs::config::MempalaceConfig::new(Some(temp.path().join("clip-cfg")));
+    clip_config.embedding_model = "ClipVitB32".to_string();
+    clip_config.embedding_dimensions = 384;
+    assert!(
+        mempalace_rs::media_ingest::production_media_embedder(&clip_config)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
