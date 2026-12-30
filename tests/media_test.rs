@@ -817,6 +817,9 @@ fn search_filters_cutoff_dates_and_empty_rendering() {
     assert_eq!(hit["results"].as_array().unwrap().len(), 1);
     let wrong_wing = request("needle fixture", Some("other"), None, None, None, None);
     assert_eq!(wrong_wing["results"].as_array().unwrap().len(), 0);
+    let stored_path = index.all_assets().unwrap()[0].asset.source_file.clone();
+    let by_source_path = request("needle fixture", None, Some(stored_path), None, None, None);
+    assert_eq!(by_source_path["results"].as_array().unwrap().len(), 1);
     let by_title = request(
         "needle fixture",
         None,
@@ -825,7 +828,7 @@ fn search_filters_cutoff_dates_and_empty_rendering() {
         None,
         None,
     );
-    assert_eq!(by_title["results"].as_array().unwrap().len(), 1);
+    assert_eq!(by_title["results"].as_array().unwrap().len(), 0);
     let cutoff = request("needle fixture", None, None, Some(0.5), None, None);
     assert_eq!(cutoff["results"].as_array().unwrap().len(), 1);
     let no_match_cutoff = request("zzzzzz", None, None, Some(0.5), None, None);

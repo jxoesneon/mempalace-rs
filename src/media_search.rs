@@ -201,11 +201,7 @@ fn media_candidates(input: MediaCandidateInput<'_>) -> (Vec<RankedHit>, usize, O
         .into_iter()
         .filter(|row| wing.is_none_or(|expected| row.wing == expected))
         .filter(|row| room.is_none_or(|expected| row.room == expected))
-        .filter(|row| {
-            source_file.is_none_or(|expected| {
-                row.asset.source_file == expected || row.asset.title == expected
-            })
-        })
+        .filter(|row| source_file.is_none_or(|expected| row.asset.source_file == expected))
         .filter(|row| row_in_window(row, since_epoch, before_epoch))
         .collect();
     if rows.is_empty() {

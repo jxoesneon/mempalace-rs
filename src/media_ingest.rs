@@ -704,6 +704,8 @@ pub fn ingest_media_source(
         ..MediaIngestReport::default()
     };
     for asset in assets {
+        asset.validate()?;
+        index.validate_related_drawer(&asset)?;
         match embedder {
             Some(embedder) => match store_media_asset(&asset, index, embedder) {
                 Ok(count) => report.stored += count,
