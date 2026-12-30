@@ -372,6 +372,28 @@ fn native_fake_embeddings_are_idempotent_and_merge_nearest_first() {
             "distance": 0.8
         }]
     });
+    let filtered_text = search_with_media(MediaSearchRequest {
+        query: "needle",
+        text_results: text_results.clone(),
+        index: Some(&index),
+        embedder: Some(&embedder),
+        wing: None,
+        room: None,
+        n_results: 10,
+        include_media: true,
+        query_task: "code",
+        options: SearchOptions {
+            max_distance: Some(0.5),
+            ..SearchOptions::default()
+        },
+    })
+    .unwrap();
+    assert!(filtered_text["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|hit| hit["result_type"] == "asset"));
+
     let merged = search_with_media(MediaSearchRequest {
         query: "needle",
         text_results,

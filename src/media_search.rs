@@ -396,7 +396,7 @@ pub fn search_with_media(request: MediaSearchRequest<'_>) -> Result<Value> {
         (request.n_results.saturating_mul(4)).min(500)
     };
 
-    let mut candidates: Vec<RankedHit> = request
+    let text_candidates: Vec<RankedHit> = request
         .text_results
         .get("results")
         .and_then(Value::as_array)
@@ -404,7 +404,12 @@ pub fn search_with_media(request: MediaSearchRequest<'_>) -> Result<Value> {
         .flatten()
         .map(text_hit)
         .collect();
-    let mut candidates_fetched = candidates.len();
+    let mut candidates_fetched = text_candidates.len();
+    let cutoff = filters.max_distance.filter(|distance| *distance > 0.0);
+    let mut candidates: Vec<RankedHit> = text_candidates
+        .into_iter()
+        .filter(|hit| cutoff.is_none_or(|cutoff| hit.distance <= cutoff))
+        .collect();
     let mut degradation = None;
     let mut media_rows = 0usize;
 
