@@ -543,6 +543,180 @@ async fn run_sweep_job(payload: Value, palace_path: &Path, config_dir: Option<&P
     }
 }
 
+fn payload_bool(payload: &Value, key: &str) -> bool {
+    payload.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn payload_usize(payload: &Value, key: &str) -> Option<usize> {
+    payload
+        .get(key)
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .map(|value| value as usize)
+}
+
+fn daemon_mine_lock_failure(error: &anyhow::Error) -> Value {
+    // Keep the service result shape aligned with upstream
+    // `mempalace/service.py::run_mine`: the machine class is top-level and
+    // `error` remains the human message. The queue worker translates it into
+    // the stored structured error object when deferring.
+    json!({
+        "success": false,
+        "exit_code": 1,
+        "kind": "mine",
+        "error": error.to_string(),
+        "error_class": crate::write_routing::LOCK_REFUSAL_ERROR_CLASS,
+    })
+}
+
+/// Execute a daemon-routed mine job directly inside the daemon worker.
+///
+/// The job runtime deliberately bypasses the MCP `mempalace_mine` tool: the
+/// tool's normal write-routing policy would submit the job back to the daemon
+/// and recurse. Here the worker owns the write turn, so both mining modes are
+/// invoked with an explicit direct-route override while preserving the rest of
+/// the upstream CLI payload fields.
+async fn run_mine_job(payload: Value, palace_path: &Path, config_dir: Option<&Path>) -> Value {
+    let Some(source_raw) = payload.get("source").and_then(Value::as_str) else {
+        return daemon_job_failure("mine source must be a non-empty path", 2);
+    };
+    if source_raw.trim().is_empty() {
+        return daemon_job_failure("mine source must be a non-empty path", 2);
+    }
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("projects")
+        .to_string();
+    if !matches!(mode.as_str(), "projects" | "convos" | "extract") {
+        return daemon_job_failure(
+            format!("invalid mode '{mode}'; expected one of: projects, convos, extract"),
+            2,
+        );
+    }
+
+    let source_path = PathBuf::from(crate::config::expand_tilde(source_raw));
+    if !source_path.is_dir() && !(mode == "convos" && source_path.is_file()) {
+        return daemon_job_failure(format!("source not found: {source_raw:?}"), 2);
+    }
+
+    let config = crate::config::MempalaceConfig::new(config_dir.map(Path::to_path_buf))
+        .with_palace_path(palace_path.to_string_lossy().to_string());
+    let source = source_path.to_string_lossy().to_string();
+    let wing = payload
+        .get("wing")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let agent = payload
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("mempalace")
+        .to_string();
+    let limit = payload_usize(&payload, "limit");
+    let dry_run = payload_bool(&payload, "dry_run");
+    let no_gitignore = payload_bool(&payload, "no_gitignore");
+    let include_ignored = payload
+        .get("include_ignored")
+        .and_then(Value::as_array)
+        .is_some_and(|values| !values.is_empty())
+        || payload_bool(&payload, "include_ignored");
+    let include_subagents = payload_bool(&payload, "include_subagents");
+    let redetect_origin = payload_bool(&payload, "redetect_origin");
+    let extract_general = payload
+        .get("extract")
+        .and_then(Value::as_str)
+        .unwrap_or("exchange")
+        == "general";
+    let max_chunks_per_file = payload_usize(&payload, "max_chunks_per_file");
+    let chunk_size = payload_usize(&payload, "chunk_size");
+    let chunk_overlap = payload_usize(&payload, "chunk_overlap");
+    let min_chunk_size = payload_usize(&payload, "min_chunk_size");
+
+    let mode_for_output = mode.clone();
+    let mined = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| anyhow!("mine runtime build failed: {e}"))?;
+        rt.block_on(async move {
+            let storage = crate::storage::Storage::open_for_config(&config)?;
+            match mode.as_str() {
+                "convos" => {
+                    let extract_mode = if extract_general {
+                        crate::extractor::ExtractionMode::General
+                    } else {
+                        crate::extractor::ExtractionMode::Exchange
+                    };
+                    let options = crate::convo_miner::ConvoMineOptions {
+                        wing_override: wing,
+                        agent: Some(agent),
+                        extract_mode,
+                        max_chunks_per_file,
+                        include_subagents,
+                        limit,
+                        dry_run,
+                        redetect_origin,
+                        write_routing_policy: Some(
+                            crate::write_routing::WriteRoutingPolicy::Direct,
+                        ),
+                        ..Default::default()
+                    };
+                    crate::convo_miner::mine_convos_with_options(
+                        &source, &storage, &config, options,
+                    )
+                    .await
+                    .and_then(|report| serde_json::to_value(report).map_err(Into::into))
+                }
+                _ => {
+                    let options = crate::miner::ProjectMineOptions {
+                        wing_override: wing,
+                        no_gitignore,
+                        include_ignored,
+                        agent: Some(agent),
+                        limit,
+                        dry_run,
+                        max_chunks_per_file,
+                        chunk_size,
+                        chunk_overlap,
+                        min_chunk_size,
+                        redetect_origin,
+                        write_routing_policy: Some(
+                            crate::write_routing::WriteRoutingPolicy::Direct,
+                        ),
+                        extract_office_formats: mode == "extract",
+                        ..Default::default()
+                    };
+                    crate::miner::mine_project_with_options(&source, &storage, &config, options)
+                        .await
+                        .and_then(|report| serde_json::to_value(report).map_err(Into::into))
+                }
+            }
+        })
+    })
+    .await;
+
+    match mined {
+        Ok(Ok(output)) => json!({
+            "success": true,
+            "exit_code": 0,
+            "kind": "mine",
+            "mode": mode_for_output,
+            "output": output,
+        }),
+        Ok(Err(err))
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<crate::write_routing::WriteLockHeld>()
+                    .is_some()
+            }) =>
+        {
+            daemon_mine_lock_failure(&err)
+        }
+        Ok(Err(err)) => daemon_job_failure(format!("mine failed: {err}"), 1),
+        Err(err) => daemon_job_failure(format!("mine task failed: {err}"), 1),
+    }
+}
+
 /// Execute one durable daemon job and return a JSON-serializable result.
 ///
 /// Dedicated maintenance kinds reuse the corresponding MCP implementations so
@@ -567,7 +741,7 @@ pub async fn execute_job(
             "palace_path": palace_path.to_string_lossy(),
         }),
         "mcp_tool" => run_mcp_tool(&payload, palace_path, config_dir).await,
-        "mine" => run_tool_against_palace("mempalace_mine", payload, palace_path, config_dir).await,
+        "mine" => run_mine_job(payload, palace_path, config_dir).await,
         "sync" => run_tool_against_palace("mempalace_sync", payload, palace_path, config_dir).await,
         "sweep" => run_sweep_job(payload, palace_path, config_dir).await,
         "diary_write" => {

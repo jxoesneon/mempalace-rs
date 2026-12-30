@@ -246,6 +246,17 @@ enum Commands {
     Compress {
         #[arg(short, long)]
         wing: Option<String>,
+        #[arg(
+            long,
+            help = "Preview compressed drawers without rewriting palace bytes"
+        )]
+        dry_run: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Entity replacement configuration JSON"
+        )]
+        config: Option<PathBuf>,
     },
     #[command(
         alias = "wake-up",
@@ -3090,9 +3101,19 @@ async fn run_app(cli: Cli) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Commands::Compress { wing } => {
-            let storage = open_storage(&config)?;
-            storage.compress_drawers(&config, wing).await?;
+        Commands::Compress {
+            wing,
+            dry_run,
+            config: entity_config,
+        } => {
+            mempalace_rs::compress::compress_drawers(
+                &config,
+                mempalace_rs::compress::CompressOptions {
+                    wing,
+                    dry_run,
+                    config_path: entity_config,
+                },
+            )?;
         }
         Commands::Wakeup { wing } => {
             let result = mempalace_rs::layers::wake_up_context(&config, wing.as_deref())?;

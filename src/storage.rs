@@ -587,15 +587,13 @@ impl Storage {
         config: &MempalaceConfig,
         wing: Option<String>,
     ) -> Result<()> {
-        if let Ok(vs) = open_vector_storage(config) {
-            if let Ok(records) = vs.get_memories(wing.as_deref(), None, usize::MAX) {
-                tracing::info!("🗜  Compressing Drawers");
-                for record in records {
-                    let compressed = crate::dialect::AAAKContext::compress(&record.text_content);
-                    tracing::info!("{}", compressed);
-                }
-            }
-        }
+        crate::compress::compress_drawers(
+            config,
+            crate::compress::CompressOptions {
+                wing,
+                ..crate::compress::CompressOptions::default()
+            },
+        )?;
         Ok(())
     }
 
@@ -1116,14 +1114,9 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = MempalaceConfig::new(Some(temp_dir.path().to_path_buf()));
 
-        // Test compress with invalid vector storage (should gracefully return ok)
-        let invalid_config = MempalaceConfig {
-            collection_name: "non_existent_12345".to_string(),
-            ..config.clone()
-        };
-
+        // Empty valid vector storage is a no-op success.
         let storage = Storage::new(":memory:").unwrap();
-        let result = storage.compress_drawers(&invalid_config, None).await;
+        let result = storage.compress_drawers(&config, None).await;
         assert!(result.is_ok());
     }
 }
