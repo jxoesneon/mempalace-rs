@@ -77,10 +77,10 @@ _Verified multi-hop reasoning, 1M+ token persistence, and structural integrity._
 <!-- GOLD_STANDARD_START -->
 | Benchmark | Score | Metric | Latency |
 |-----------|-------|--------|---------|
-| **RULER     ** | 1.000 | nDCG       | 116.0 ms |
-| **STRUCTMEM ** | 1.000 | Structural | 37.0 ms |
-| **BABILONG  ** | 1.000 | Reasoning  | 42.0 ms |
-| **BEAM      ** | 1.000 | Nugget     | 23.0 ms |
+| **RULER     ** | 1.000 | nDCG       | 131.0 ms |
+| **STRUCTMEM ** | 1.000 | Structural | 32.0 ms |
+| **BABILONG  ** | 1.000 | Reasoning  | 50.0 ms |
+| **BEAM      ** | 1.000 | Nugget     | 28.0 ms |
 <!-- GOLD_STANDARD_END -->
 
 > [!TIP]
@@ -93,10 +93,10 @@ _Raw throughput measured on local hardware._
 <!-- BENCH_TABLE_START -->
 | Operation          | Throughput        | Latency |
 |--------------------|-------------------|---------|
-| AAAK Compression   | ~7729 ops/sec     | 129 µs  |
-| Entity Detection   | ~423492 ops/sec   | 2 µs    |
-| Token Counting     | ~6788222 ops/sec  | 147 ns  |
-| Compression Stats  | ~2502359 ops/sec  | 400 ns  |
+| AAAK Compression   | ~7600 ops/sec     | 132 µs  |
+| Entity Detection   | ~410245 ops/sec   | 2 µs    |
+| Token Counting     | ~7093221 ops/sec  | 141 ns  |
+| Compression Stats  | ~2942790 ops/sec  | 340 ns  |
 <!-- BENCH_TABLE_END -->
 
 _Benchmarks performed on Apple Silicon M4. Results are generated autonomously by CI on every release._
