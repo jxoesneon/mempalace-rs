@@ -173,7 +173,6 @@ pub fn discover_media_assets(
 
     let project = project
         .map(str::trim)
-        .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| default_project_name(&root));
     if project.trim().is_empty() {
