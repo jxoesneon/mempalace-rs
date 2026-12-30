@@ -537,15 +537,14 @@ pub async fn mine_convos_with_options(
     config: &MempalaceConfig,
     options: ConvoMineOptions,
 ) -> Result<ConvoMineReport> {
-    let routing_decision = enforce_write_route(
-        options.write_routing_policy,
-        config.write_routing_policy,
-        options.daemon_available,
-        options.daemon_can_start,
-    )?;
-
     let convo_path_raw = Path::new(dir);
     if !convo_path_raw.exists() {
+        let routing_decision = enforce_write_route(
+            options.write_routing_policy,
+            config.write_routing_policy,
+            options.daemon_available,
+            options.daemon_can_start,
+        )?;
         return Ok(ConvoMineReport {
             routing_decision: Some(routing_decision),
             dry_run: options.dry_run,
@@ -553,6 +552,77 @@ pub async fn mine_convos_with_options(
         });
     }
     let convo_path = convo_path_raw.canonicalize()?;
+
+    let effective_policy = options
+        .write_routing_policy
+        .unwrap_or(config.write_routing_policy);
+    let daemon_available = options.daemon_available
+        || (effective_policy != WriteRoutingPolicy::Direct
+            && crate::write_routing::probe_daemon_available(config).await);
+    let routing_decision = enforce_write_route(
+        options.write_routing_policy,
+        config.write_routing_policy,
+        daemon_available,
+        options.daemon_can_start,
+    )?;
+
+    if routing_decision.use_daemon() {
+        let payload = json!({
+            "source": convo_path.to_string_lossy(),
+            "mode": "convos",
+            "wing": options.wing_override.clone(),
+            "agent": options.agent.clone(),
+            "limit": options.limit.unwrap_or(0),
+            "dry_run": options.dry_run,
+            "extract": options.extract_mode.as_str(),
+            "include_ignored": options.include_ignored,
+            "include_subagents": options.include_subagents,
+            "max_chunks_per_file": options.max_chunks_per_file,
+            "redetect_origin": options.redetect_origin,
+        });
+        let job = crate::write_routing::submit_daemon_job(
+            config,
+            "mine",
+            payload,
+            None,
+            true,
+            std::time::Duration::from_secs(60),
+        )
+        .await?;
+        if crate::write_routing::job_deferred_by_lock(&job) {
+            let message = job
+                .error
+                .as_ref()
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("palace write lock is held by another process");
+            anyhow::bail!("daemon mine deferred: {}", message);
+        }
+        if job.state != "succeeded" {
+            let message = job
+                .error
+                .as_ref()
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("daemon mine job failed");
+            anyhow::bail!("daemon mine job {}: {}", job.state, message);
+        }
+        let mut routed_report = job
+            .result
+            .as_ref()
+            .and_then(|result| result.get("output"))
+            .and_then(|output| serde_json::from_value::<ConvoMineReport>(output.clone()).ok())
+            .unwrap_or_default();
+        routed_report.routing_decision = Some(routing_decision);
+        routed_report.dry_run = options.dry_run;
+        return Ok(routed_report);
+    }
+
+    let _write_lock = if options.dry_run {
+        None
+    } else {
+        Some(crate::write_routing::try_acquire_write_lock(config)?)
+    };
 
     let files = get_mineable_convo_files_with_options(
         &convo_path,
