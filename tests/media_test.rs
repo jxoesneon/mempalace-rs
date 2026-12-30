@@ -806,6 +806,18 @@ fn query_provider_failures_and_dimension_mismatch_use_explicit_fallback() {
         .as_str()
         .unwrap()
         .contains("dimension mismatch"));
+
+    std::fs::remove_file(&index.vector_path).unwrap();
+    let merged = merged_search(&index, Some(&embedder), "needle fixture");
+    assert_eq!(merged["media_degraded"], true);
+    assert!(merged["media_degraded_reason"]
+        .as_str()
+        .unwrap()
+        .contains("index file is missing"));
+    assert_eq!(
+        merged["results"][0]["matched_via"],
+        "metadata_lexical_degraded"
+    );
 }
 
 #[test]

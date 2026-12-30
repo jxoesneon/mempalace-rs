@@ -226,38 +226,60 @@ fn media_candidates(input: MediaCandidateInput<'_>) -> (Vec<RankedHit>, usize, O
         };
         match query_vector {
             Ok(query_vector) if query_vector.len() == dimension => {
-                match open_usearch_index(&index.vector_path, dimension) {
-                    Ok(vector_index) => {
-                        match VectorBackend::search(&vector_index, &query_vector, pool_size) {
-                            Ok(vector_hits) => {
-                                let by_key: HashMap<u64, &StoredMediaAsset> = rows
-                                    .iter()
-                                    .filter(|row| row.is_vector_indexed())
-                                    .map(|row| (row.vector_key, row))
-                                    .collect();
-                                for hit in vector_hits {
-                                    let Some(row) = by_key.get(&hit.key) else {
-                                        continue;
-                                    };
-                                    if cutoff.is_some_and(|cutoff| hit.distance > cutoff) {
-                                        continue;
+                if !index.vector_path.is_file() {
+                    degradation = Some(
+                        "media vector index unavailable, using metadata fallback: index file is missing"
+                            .to_string(),
+                    );
+                } else {
+                    match open_usearch_index(&index.vector_path, dimension) {
+                        Ok(vector_index) => {
+                            let by_key: HashMap<u64, &StoredMediaAsset> = rows
+                                .iter()
+                                .filter(|row| row.is_vector_indexed())
+                                .map(|row| (row.vector_key, row))
+                                .collect();
+                            let allowed_keys: Vec<u64> = by_key.keys().copied().collect();
+                            let vector_hits = if allowed_keys.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                VectorBackend::filtered_search(
+                                    &vector_index,
+                                    &query_vector,
+                                    pool_size,
+                                    &allowed_keys,
+                                )
+                            };
+                            match vector_hits {
+                                Ok(vector_hits) => {
+                                    for hit in vector_hits {
+                                        let Some(row) = by_key.get(&hit.key) else {
+                                            continue;
+                                        };
+                                        if cutoff.is_some_and(|cutoff| hit.distance > cutoff) {
+                                            continue;
+                                        }
+                                        vector_keys.insert(hit.key);
+                                        let similarity = (1.0 - hit.distance).clamp(-1.0, 1.0);
+                                        candidates.push(metadata_hit(
+                                            row,
+                                            similarity,
+                                            "shared_vector",
+                                        ));
                                     }
-                                    vector_keys.insert(hit.key);
-                                    let similarity = (1.0 - hit.distance).clamp(-1.0, 1.0);
-                                    candidates.push(metadata_hit(row, similarity, "shared_vector"));
+                                }
+                                Err(err) => {
+                                    degradation = Some(format!(
+                                        "media vector search unavailable, using metadata fallback: {err}"
+                                    ));
                                 }
                             }
-                            Err(err) => {
-                                degradation = Some(format!(
-                                    "media vector search unavailable, using metadata fallback: {err}"
-                                ));
-                            }
                         }
-                    }
-                    Err(err) => {
-                        degradation = Some(format!(
-                            "media vector index unavailable, using metadata fallback: {err}"
-                        ));
+                        Err(err) => {
+                            degradation = Some(format!(
+                                "media vector index unavailable, using metadata fallback: {err}"
+                            ));
+                        }
                     }
                 }
             }
