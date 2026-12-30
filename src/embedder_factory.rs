@@ -15,11 +15,24 @@ impl EmbedderFactory {
     /// Returns a cloned Arc to the global singleton TextEmbedding engine.
     /// Thread-safe and initialized exactly once per process.
     pub fn get_embedder() -> Result<Arc<Mutex<TextEmbedding>>> {
+        let requested_model = configured_fastembed_model()?;
+        Self::get_embedder_for_model(&requested_model)
+    }
+
+    /// Returns the singleton fastembed engine for an explicit model.
+    ///
+    /// The process-wide singleton still refuses live model swaps: ONNX model
+    /// sessions are expensive and vector identity must not change underneath
+    /// an already-open palace. Output-width adaptation (notably EmbeddingGemma
+    /// MRL truncation) is handled by `embedder::LocalFastEmbedder`, so this
+    /// factory validates only the fastembed model name here.
+    pub fn get_embedder_for_model(requested_model: &str) -> Result<Arc<Mutex<TextEmbedding>>> {
+        let (model, _) = parse_fastembed_model(requested_model)?;
+        let cache_key = format!("{model:?}");
         let mut guard = GLOBAL_EMBEDDER.lock().unwrap();
 
-        let requested_model = configured_fastembed_model()?;
         if let Some((active_model, emb)) = &*guard {
-            if active_model != &requested_model {
+            if active_model != &cache_key {
                 return Err(anyhow::anyhow!(
                     "Embedder model mismatch: process initialized '{active_model}', requested '{requested_model}'. Restart the process after changing MEMPALACE_EMBEDDER_MODEL."
                 ));
@@ -45,18 +58,13 @@ impl EmbedderFactory {
                     .filter(|p| p.exists())
             });
 
-        let (model, dimensions) = parse_fastembed_model(&requested_model)?;
-        let expected_dimensions = configured_embedding_dimensions();
-        if dimensions != expected_dimensions {
-            return Err(anyhow::anyhow!(
-                "Embedding dimension mismatch: model '{requested_model}' produces {dimensions} dimensions, but this palace expects {expected_dimensions}. Rebuild the palace index or choose a {expected_dimensions}-dimension model."
-            ));
-        }
-
         let mut init_opts = TextInitOptions::new(model).with_show_download_progress(false);
 
         if let Some(cache) = cache_dir {
             init_opts = init_opts.with_cache_dir(cache);
+        }
+        if let Some(threads) = configured_embedding_threads() {
+            init_opts = init_opts.with_intra_threads(threads);
         }
 
         let emb = match TextEmbedding::try_new(init_opts) {
@@ -68,7 +76,7 @@ impl EmbedderFactory {
         };
 
         let arc_emb = Arc::new(Mutex::new(emb));
-        *guard = Some((requested_model, arc_emb.clone()));
+        *guard = Some((cache_key, arc_emb.clone()));
         Ok(arc_emb)
     }
 }
@@ -108,11 +116,15 @@ fn configured_fastembed_model() -> Result<String> {
     Ok(crate::config::MempalaceConfig::default().fastembed_model_name())
 }
 
-fn configured_embedding_dimensions() -> usize {
-    std::env::var("MEMPALACE_EMBEDDING_DIMENSIONS")
+fn configured_embedding_threads() -> Option<usize> {
+    std::env::var("MEMPALACE_EMBEDDING_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| crate::config::MempalaceConfig::default().embedding_dimensions)
+        .filter(|threads| *threads > 0)
+        .or_else(|| {
+            let threads = crate::config::MempalaceConfig::default().embedding_threads;
+            (threads > 0).then_some(threads)
+        })
 }
 
 #[cfg(test)]

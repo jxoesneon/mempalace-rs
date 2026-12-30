@@ -414,11 +414,13 @@ impl McpServer {
         let _ = fs::create_dir_all(&config.config_dir);
         let _ = config.ensure_palace_dirs();
 
-        let _ = tokio::task::spawn_blocking(|| {
-            crate::embedder_factory::EmbedderFactory::get_embedder()
-        })
-        .await
-        .map_err(|e| anyhow!("EmbedderFactory init panicked: {e}"))?;
+        if !config.uses_openai_compat_embedder() {
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::embedder_factory::EmbedderFactory::get_embedder()
+            })
+            .await
+            .map_err(|e| anyhow!("EmbedderFactory init panicked: {e}"))?;
+        }
 
         let searcher = Arc::new(Searcher::new(config.clone()));
 

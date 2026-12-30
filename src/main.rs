@@ -26,8 +26,6 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-const VECTOR_DIMS: usize = 384;
-
 fn default_backup_dir(config: &MempalaceConfig) -> PathBuf {
     config.config_dir.join("backups")
 }
@@ -128,6 +126,11 @@ enum Commands {
         limit: Option<usize>,
         #[arg(long, help = "Log to stdout instead of writing to storage")]
         dry_run: bool,
+    },
+    #[command(about = "Inspect or update palace-level operational metadata")]
+    Palace {
+        #[command(subcommand)]
+        palace_command: PalaceCommands,
     },
     #[command(about = "Find anything, exact words")]
     Search {
@@ -423,6 +426,26 @@ enum Commands {
     Benchmark {
         #[command(subcommand)]
         bench_type: BenchCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum PalaceCommands {
+    #[command(
+        name = "set-embedder",
+        about = "Record the embedding model identity for this palace"
+    )]
+    SetEmbedder {
+        #[arg(
+            long,
+            help = "Embedder model name (defaults to configured MEMPALACE_EMBEDDER_MODEL)"
+        )]
+        model: Option<String>,
+        #[arg(
+            long,
+            help = "Overwrite a different recorded embedder identity without re-embedding"
+        )]
+        force: bool,
     },
 }
 
@@ -1148,9 +1171,27 @@ fn handle_repair_status(config: &MempalaceConfig, json: bool) -> Result<()> {
         (None, None)
     };
 
+    let index_dimensions = if sqlite_exists {
+        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT value FROM palace_meta WHERE key = 'dimensions'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|dimensions| *dimensions > 0)
+            .unwrap_or(config.embedding_dimensions)
+    } else {
+        config.embedding_dimensions
+    };
+
     let (index_size, index_capacity, index_error) = if index_exists {
         let opts = usearch::IndexOptions {
-            dimensions: VECTOR_DIMS,
+            dimensions: index_dimensions,
             metric: usearch::MetricKind::Cos,
             quantization: usearch::ScalarKind::F32,
             connectivity: 16,
@@ -2875,6 +2916,38 @@ async fn run_app(cli: Cli) -> Result<()> {
             }
             println!("  ✓ Successfully mined {} in {} mode", dir, m);
         }
+        Commands::Palace { palace_command } => match palace_command {
+            PalaceCommands::SetEmbedder { model, force } => {
+                let (old, new) = mempalace_rs::embedder::set_palace_embedder_identity(
+                    &config,
+                    model.as_deref(),
+                    force,
+                )?;
+                let changed_model = old
+                    .as_ref()
+                    .is_some_and(|old| old.model_name != new.model_name);
+                match old {
+                    Some(old) => println!(
+                        "Palace embedder updated: '{}' (dim={}) -> '{}' (dim={})",
+                        old.model_name, old.dimensions, new.model_name, new.dimensions
+                    ),
+                    None => println!(
+                        "Palace embedder recorded: '{}' (dim={})",
+                        new.model_name, new.dimensions
+                    ),
+                }
+                if changed_model {
+                    println!(
+                        "Warning: existing vectors were not re-embedded. Configure the matching active embedder, then run `mempalace repair rebuild-index` before vector search."
+                    );
+                }
+                if new.dimensions == 0 {
+                    println!(
+                        "Warning: dimensions unknown for a non-configured model; vector storage will refuse to open until the matching provider is configured or the palace is re-embedded."
+                    );
+                }
+            }
+        },
         Commands::Search {
             query,
             wing,

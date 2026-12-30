@@ -26,6 +26,7 @@ pub mod dialect;
 pub mod diary;
 pub mod diary_ingest;
 pub mod dynamics;
+pub mod embedder;
 pub mod embedder_factory;
 pub mod embedder_openai;
 pub mod embedding;
