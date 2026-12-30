@@ -67,7 +67,7 @@ fn minimal_pdf_fixture(text: &str) -> Vec<u8> {
         .replace('(', "\\(")
         .replace(')', "\\)");
     let stream = format!("BT /F1 18 Tf 72 720 Td ({escaped}) Tj ET\n");
-    let objects = vec![
+    let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
