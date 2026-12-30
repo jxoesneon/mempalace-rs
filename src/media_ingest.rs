@@ -716,7 +716,7 @@ pub fn ingest_media_source(
                     index.upsert_degraded(&asset, &err.message)?;
                     report.degraded += 1;
                 }
-                Err(err) if mode == MediaIngestionMode::MetadataOnlyDegraded => {
+                Err(err) if mode == MediaIngestionMode::MetadataOnlyDegraded && !err.is_setup() => {
                     index.upsert_degraded(&asset, &err.message)?;
                     report.degraded += 1;
                     report.failures.push(err.message);
