@@ -58,6 +58,7 @@ pub mod normalize;
 pub mod onboarding;
 pub mod palace_audit;
 pub mod palace_graph;
+pub mod project_config;
 pub mod project_scanner;
 pub mod query_sanitizer;
 pub mod retention;

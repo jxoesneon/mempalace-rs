@@ -8,6 +8,7 @@ pub const DEFAULT_COLLECTION_NAME: &str = "mempalace_drawers";
 pub const DEFAULT_EMBEDDING_MODEL: &str = "minilm";
 pub const DEFAULT_FASTEMBED_MODEL: &str = "AllMiniLML6V2";
 pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = 384;
+pub const DEFAULT_EMBEDDINGGEMMA2_REVISION: &str = "914f7f89142e33e77833254d9c9b90c3cef7303b";
 
 pub fn default_topic_wings() -> Vec<String> {
     vec![
@@ -124,6 +125,30 @@ pub struct MempalaceConfig {
     pub collection_name: String,
     #[serde(default = "default_vector_backend")]
     pub vector_backend: String,
+    #[serde(default)]
+    pub qdrant_url: Option<String>,
+    #[serde(skip)]
+    pub qdrant_api_key: Option<String>,
+    #[serde(default)]
+    pub qdrant_namespace: Option<String>,
+    #[serde(default = "default_qdrant_timeout_seconds")]
+    pub qdrant_timeout_seconds: u64,
+    #[serde(default)]
+    pub milvus_uri: Option<String>,
+    #[serde(skip)]
+    pub milvus_token: Option<String>,
+    #[serde(default)]
+    pub milvus_db_name: Option<String>,
+    #[serde(default)]
+    pub milvus_namespace: Option<String>,
+    #[serde(default = "default_milvus_consistency_level")]
+    pub milvus_consistency_level: String,
+    #[serde(skip)]
+    pub pgvector_dsn: Option<String>,
+    #[serde(default)]
+    pub pgvector_namespace: Option<String>,
+    #[serde(default)]
+    pub pgvector_shared_namespace: Option<String>,
     pub topic_wings: Vec<String>,
     pub hall_keywords: HashMap<String, Vec<String>>,
     pub people_map: HashMap<String, String>,
@@ -145,6 +170,24 @@ pub struct MempalaceConfig {
     pub embedding_timeout_seconds: u64,
     #[serde(default = "default_embedding_dimensions")]
     pub embedding_dimensions: usize,
+    #[serde(default = "default_embeddinggemma_batch_size")]
+    pub embeddinggemma_batch_size: usize,
+    #[serde(default)]
+    pub embeddinggemma2_batch_size: Option<usize>,
+    #[serde(default = "default_embeddinggemma2_dimension")]
+    pub embeddinggemma2_dimension: usize,
+    #[serde(default = "default_embeddinggemma2_modalities")]
+    pub embeddinggemma2_modalities: String,
+    #[serde(default = "default_embeddinggemma2_revision")]
+    pub embeddinggemma2_revision: String,
+    #[serde(default)]
+    pub llm_endpoint: Option<String>,
+    #[serde(skip)]
+    pub llm_key: Option<String>,
+    #[serde(default)]
+    pub llm_model: Option<String>,
+    #[serde(default)]
+    pub accept_external_llm: bool,
     #[serde(default = "default_search_results")]
     pub search_results: usize,
     #[serde(default = "default_hybrid_vector_weight")]
@@ -171,6 +214,54 @@ pub struct MempalaceConfig {
     pub hooks_auto_save: bool,
     #[serde(default = "default_max_backups")]
     pub max_backups: usize,
+    #[serde(default)]
+    pub convo_spellcheck: bool,
+    #[serde(default = "default_topic_tunnel_min_count")]
+    pub topic_tunnel_min_count: usize,
+    #[serde(default = "default_hallway_min_count")]
+    pub hallway_min_count: usize,
+    #[serde(default = "default_hallway_auto_max_wing_drawers")]
+    pub hallway_auto_max_wing_drawers: usize,
+    #[serde(default = "default_post_mine_integrity_check")]
+    pub post_mine_integrity_check: String,
+    #[serde(default = "default_integrity_full_check_interval_hours")]
+    pub integrity_full_check_interval_hours: f64,
+    #[serde(default = "default_min_free_disk_mb")]
+    pub min_free_disk_mb: f64,
+    #[serde(default = "default_hnsw_max_link_ratio")]
+    pub hnsw_max_link_ratio: f64,
+    #[serde(default)]
+    pub search_reranker: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default = "default_hook_silent_save")]
+    pub hook_silent_save: bool,
+    #[serde(default)]
+    pub hook_desktop_toast: bool,
+    #[serde(default)]
+    pub hooks_daemon: bool,
+    #[serde(default = "default_write_routing_policy")]
+    pub hook_write_routing_policy: crate::write_routing::WriteRoutingPolicy,
+    #[serde(default)]
+    pub eager_warmup: bool,
+    #[serde(default)]
+    pub mcp_read_only: bool,
+    #[serde(default = "default_mcp_idle_hours")]
+    pub mcp_idle_hours: f64,
+    #[serde(default = "default_mcp_writer_wait_seconds")]
+    pub mcp_writer_wait_seconds: f64,
+    #[serde(default = "default_mcp_write_stall_warn_seconds")]
+    pub mcp_write_stall_warn_seconds: f64,
+    #[serde(default)]
+    pub mcp_write_stall_exit_seconds: f64,
+    #[serde(default = "default_startup_integrity_max_mb")]
+    pub startup_integrity_max_mb: f64,
+    #[serde(default)]
+    pub mine_pid_file: Option<String>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default = "default_slow_call_warn_seconds")]
+    pub slow_call_warn_seconds: f64,
     #[serde(default = "default_write_routing_policy")]
     pub write_routing_policy: crate::write_routing::WriteRoutingPolicy,
     #[serde(default = "default_chunk_size")]
@@ -268,6 +359,82 @@ fn default_max_backups() -> usize {
     10
 }
 
+fn default_qdrant_timeout_seconds() -> u64 {
+    10
+}
+
+fn default_milvus_consistency_level() -> String {
+    "Strong".into()
+}
+
+fn default_embeddinggemma_batch_size() -> usize {
+    32
+}
+
+fn default_embeddinggemma2_dimension() -> usize {
+    768
+}
+
+fn default_embeddinggemma2_modalities() -> String {
+    "text".into()
+}
+
+fn default_embeddinggemma2_revision() -> String {
+    DEFAULT_EMBEDDINGGEMMA2_REVISION.into()
+}
+
+fn default_topic_tunnel_min_count() -> usize {
+    1
+}
+
+fn default_hallway_min_count() -> usize {
+    2
+}
+
+fn default_hallway_auto_max_wing_drawers() -> usize {
+    100_000
+}
+
+fn default_post_mine_integrity_check() -> String {
+    "scoped".into()
+}
+
+fn default_integrity_full_check_interval_hours() -> f64 {
+    24.0
+}
+
+fn default_min_free_disk_mb() -> f64 {
+    1024.0
+}
+
+fn default_hnsw_max_link_ratio() -> f64 {
+    10.0
+}
+
+fn default_hook_silent_save() -> bool {
+    true
+}
+
+fn default_mcp_idle_hours() -> f64 {
+    8.0
+}
+
+fn default_mcp_writer_wait_seconds() -> f64 {
+    120.0
+}
+
+fn default_mcp_write_stall_warn_seconds() -> f64 {
+    60.0
+}
+
+fn default_startup_integrity_max_mb() -> f64 {
+    1024.0
+}
+
+fn default_slow_call_warn_seconds() -> f64 {
+    2.0
+}
+
 fn default_write_routing_policy() -> crate::write_routing::WriteRoutingPolicy {
     crate::write_routing::WriteRoutingPolicy::Direct
 }
@@ -316,6 +483,18 @@ impl Default for MempalaceConfig {
             palace_path,
             collection_name: DEFAULT_COLLECTION_NAME.to_string(),
             vector_backend: default_vector_backend(),
+            qdrant_url: None,
+            qdrant_api_key: None,
+            qdrant_namespace: None,
+            qdrant_timeout_seconds: default_qdrant_timeout_seconds(),
+            milvus_uri: None,
+            milvus_token: None,
+            milvus_db_name: None,
+            milvus_namespace: None,
+            milvus_consistency_level: default_milvus_consistency_level(),
+            pgvector_dsn: None,
+            pgvector_namespace: None,
+            pgvector_shared_namespace: None,
             topic_wings: default_topic_wings(),
             hall_keywords: default_hall_keywords(),
             people_map: HashMap::new(),
@@ -328,6 +507,15 @@ impl Default for MempalaceConfig {
             embedding_batch_size: default_embedding_batch_size(),
             embedding_timeout_seconds: default_embedding_timeout_seconds(),
             embedding_dimensions: default_embedding_dimensions(),
+            embeddinggemma_batch_size: default_embeddinggemma_batch_size(),
+            embeddinggemma2_batch_size: None,
+            embeddinggemma2_dimension: default_embeddinggemma2_dimension(),
+            embeddinggemma2_modalities: default_embeddinggemma2_modalities(),
+            embeddinggemma2_revision: default_embeddinggemma2_revision(),
+            llm_endpoint: None,
+            llm_key: None,
+            llm_model: None,
+            accept_external_llm: false,
             search_results: default_search_results(),
             hybrid_vector_weight: default_hybrid_vector_weight(),
             hybrid_bm25_weight: default_hybrid_bm25_weight(),
@@ -341,6 +529,30 @@ impl Default for MempalaceConfig {
             entity_languages: default_entity_languages(),
             hooks_auto_save: default_hooks_auto_save(),
             max_backups: default_max_backups(),
+            convo_spellcheck: false,
+            topic_tunnel_min_count: default_topic_tunnel_min_count(),
+            hallway_min_count: default_hallway_min_count(),
+            hallway_auto_max_wing_drawers: default_hallway_auto_max_wing_drawers(),
+            post_mine_integrity_check: default_post_mine_integrity_check(),
+            integrity_full_check_interval_hours: default_integrity_full_check_interval_hours(),
+            min_free_disk_mb: default_min_free_disk_mb(),
+            hnsw_max_link_ratio: default_hnsw_max_link_ratio(),
+            search_reranker: None,
+            lang: None,
+            hook_silent_save: default_hook_silent_save(),
+            hook_desktop_toast: false,
+            hooks_daemon: false,
+            hook_write_routing_policy: crate::write_routing::WriteRoutingPolicy::Direct,
+            eager_warmup: false,
+            mcp_read_only: false,
+            mcp_idle_hours: default_mcp_idle_hours(),
+            mcp_writer_wait_seconds: default_mcp_writer_wait_seconds(),
+            mcp_write_stall_warn_seconds: default_mcp_write_stall_warn_seconds(),
+            mcp_write_stall_exit_seconds: 0.0,
+            startup_integrity_max_mb: default_startup_integrity_max_mb(),
+            mine_pid_file: None,
+            log_file: None,
+            slow_call_warn_seconds: default_slow_call_warn_seconds(),
             write_routing_policy: crate::write_routing::WriteRoutingPolicy::Direct,
             chunk_size: 800,
             chunk_overlap: 100,
@@ -420,6 +632,52 @@ fn first_env(names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| env_non_empty(name))
 }
 
+fn parse_env_f64(name: &str) -> Option<f64> {
+    env_non_empty(name)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn read_secret_env_or_file(secret_name: &str, file_name: &str) -> Option<String> {
+    if let Some(secret) = env_non_empty(secret_name) {
+        return Some(secret);
+    }
+    let path = env_non_empty(file_name)?;
+    let secret = fs::read_to_string(expand_tilde(&path))
+        .ok()?
+        .trim()
+        .to_string();
+    (!secret.is_empty()).then_some(secret)
+}
+
+fn json_str(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn json_usize(value: &serde_json::Value, key: &str) -> Option<usize> {
+    value.get(key).and_then(|v| v.as_u64()).map(|v| v as usize)
+}
+
+fn json_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|v| v.as_u64())
+}
+
+fn json_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
+    value
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+}
+
+fn json_bool(value: &serde_json::Value, key: &str) -> Option<bool> {
+    value.get(key).and_then(|v| v.as_bool())
+}
+
 /// Resolve the configuration directory using upstream's XDG-compatible order:
 /// explicit `MEMPALACE_CONFIG_DIR`, an existing legacy install in
 /// `~/.mempalace`, absolute `XDG_CONFIG_HOME/mempalace`, then
@@ -464,6 +722,18 @@ impl MempalaceConfig {
             palace_path,
             collection_name: DEFAULT_COLLECTION_NAME.to_string(),
             vector_backend: default_vector_backend(),
+            qdrant_url: None,
+            qdrant_api_key: None,
+            qdrant_namespace: None,
+            qdrant_timeout_seconds: default_qdrant_timeout_seconds(),
+            milvus_uri: None,
+            milvus_token: None,
+            milvus_db_name: None,
+            milvus_namespace: None,
+            milvus_consistency_level: default_milvus_consistency_level(),
+            pgvector_dsn: None,
+            pgvector_namespace: None,
+            pgvector_shared_namespace: None,
             topic_wings: default_topic_wings(),
             hall_keywords: default_hall_keywords(),
             people_map: HashMap::new(),
@@ -476,6 +746,15 @@ impl MempalaceConfig {
             embedding_batch_size: default_embedding_batch_size(),
             embedding_timeout_seconds: default_embedding_timeout_seconds(),
             embedding_dimensions: default_embedding_dimensions(),
+            embeddinggemma_batch_size: default_embeddinggemma_batch_size(),
+            embeddinggemma2_batch_size: None,
+            embeddinggemma2_dimension: default_embeddinggemma2_dimension(),
+            embeddinggemma2_modalities: default_embeddinggemma2_modalities(),
+            embeddinggemma2_revision: default_embeddinggemma2_revision(),
+            llm_endpoint: None,
+            llm_key: None,
+            llm_model: None,
+            accept_external_llm: false,
             search_results: default_search_results(),
             hybrid_vector_weight: default_hybrid_vector_weight(),
             hybrid_bm25_weight: default_hybrid_bm25_weight(),
@@ -489,6 +768,30 @@ impl MempalaceConfig {
             entity_languages: default_entity_languages(),
             hooks_auto_save: default_hooks_auto_save(),
             max_backups: default_max_backups(),
+            convo_spellcheck: false,
+            topic_tunnel_min_count: default_topic_tunnel_min_count(),
+            hallway_min_count: default_hallway_min_count(),
+            hallway_auto_max_wing_drawers: default_hallway_auto_max_wing_drawers(),
+            post_mine_integrity_check: default_post_mine_integrity_check(),
+            integrity_full_check_interval_hours: default_integrity_full_check_interval_hours(),
+            min_free_disk_mb: default_min_free_disk_mb(),
+            hnsw_max_link_ratio: default_hnsw_max_link_ratio(),
+            search_reranker: None,
+            lang: None,
+            hook_silent_save: default_hook_silent_save(),
+            hook_desktop_toast: false,
+            hooks_daemon: false,
+            hook_write_routing_policy: crate::write_routing::WriteRoutingPolicy::Direct,
+            eager_warmup: false,
+            mcp_read_only: false,
+            mcp_idle_hours: default_mcp_idle_hours(),
+            mcp_writer_wait_seconds: default_mcp_writer_wait_seconds(),
+            mcp_write_stall_warn_seconds: default_mcp_write_stall_warn_seconds(),
+            mcp_write_stall_exit_seconds: 0.0,
+            startup_integrity_max_mb: default_startup_integrity_max_mb(),
+            mine_pid_file: None,
+            log_file: None,
+            slow_call_warn_seconds: default_slow_call_warn_seconds(),
             write_routing_policy: crate::write_routing::WriteRoutingPolicy::Direct,
             chunk_size: 800,
             chunk_overlap: 100,
@@ -898,6 +1201,204 @@ impl MempalaceConfig {
                     if let Some(value) = file_config.get("max_backups").and_then(|v| v.as_u64()) {
                         self.max_backups = value as usize;
                     }
+
+                    if let Some(value) = json_str(&file_config, "qdrant_url") {
+                        self.qdrant_url = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "qdrant_api_key") {
+                        self.qdrant_api_key = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "qdrant_namespace") {
+                        self.qdrant_namespace = Some(value);
+                    }
+                    if let Some(value) = json_u64(&file_config, "qdrant_timeout_seconds")
+                        .or_else(|| json_u64(&file_config, "qdrant_timeout"))
+                    {
+                        self.qdrant_timeout_seconds = value;
+                    }
+                    if let Some(value) = json_str(&file_config, "milvus_uri") {
+                        self.milvus_uri = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "milvus_token") {
+                        self.milvus_token = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "milvus_db_name") {
+                        self.milvus_db_name = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "milvus_namespace") {
+                        self.milvus_namespace = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "milvus_consistency_level") {
+                        self.milvus_consistency_level = value;
+                    }
+                    if let Some(value) = json_str(&file_config, "pgvector_dsn") {
+                        self.pgvector_dsn = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "pgvector_namespace") {
+                        self.pgvector_namespace = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "pgvector_shared_namespace") {
+                        self.pgvector_shared_namespace = Some(value);
+                    }
+                    if let Some(value) = json_usize(&file_config, "embeddinggemma_batch_size") {
+                        self.embeddinggemma_batch_size = value;
+                    }
+                    if let Some(value) = json_usize(&file_config, "embeddinggemma2_batch_size") {
+                        self.embeddinggemma2_batch_size = Some(value);
+                    }
+                    if let Some(value) = json_usize(&file_config, "embeddinggemma2_dimension") {
+                        self.embeddinggemma2_dimension = value;
+                    }
+                    if let Some(value) = json_str(&file_config, "embeddinggemma2_modalities") {
+                        self.embeddinggemma2_modalities = value.to_ascii_lowercase();
+                    }
+                    if let Some(value) = json_str(&file_config, "embeddinggemma2_revision") {
+                        self.embeddinggemma2_revision = value.to_ascii_lowercase();
+                    }
+                    if let Some(value) = json_str(&file_config, "llm_endpoint") {
+                        self.llm_endpoint = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "llm_key") {
+                        self.llm_key = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "llm_model") {
+                        self.llm_model = Some(value);
+                    }
+                    if let Some(value) = json_bool(&file_config, "accept_external_llm") {
+                        self.accept_external_llm = value;
+                    }
+                    if let Some(value) = json_bool(&file_config, "convo_spellcheck").or_else(|| {
+                        file_config
+                            .get("convo")
+                            .and_then(|v| v.get("spellcheck"))
+                            .and_then(|v| v.as_bool())
+                    }) {
+                        self.convo_spellcheck = value;
+                    }
+                    if let Some(value) = json_usize(&file_config, "topic_tunnel_min_count") {
+                        self.topic_tunnel_min_count = value.max(1);
+                    }
+                    if let Some(value) = json_usize(&file_config, "hallway_min_count") {
+                        self.hallway_min_count = value.max(1);
+                    }
+                    if let Some(value) = json_usize(&file_config, "hallway_auto_max_wing_drawers") {
+                        self.hallway_auto_max_wing_drawers = value;
+                    }
+                    if let Some(value) = json_str(&file_config, "post_mine_integrity_check") {
+                        let normalized = value.to_ascii_lowercase();
+                        if matches!(normalized.as_str(), "scoped" | "full") {
+                            self.post_mine_integrity_check = normalized;
+                        }
+                    }
+                    if let Some(value) =
+                        json_f64(&file_config, "integrity_full_check_interval_hours")
+                    {
+                        if value >= 0.0 {
+                            self.integrity_full_check_interval_hours = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "min_free_disk_mb") {
+                        if value >= 0.0 {
+                            self.min_free_disk_mb = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "hnsw_max_link_ratio") {
+                        if value >= 0.0 {
+                            self.hnsw_max_link_ratio = value;
+                        }
+                    }
+                    if let Some(value) = json_str(&file_config, "search_reranker") {
+                        self.search_reranker = Some(value);
+                    }
+                    if let Some(value) = json_str(&file_config, "lang") {
+                        self.lang = Some(value);
+                    }
+                    if let Some(value) = json_bool(&file_config, "hook_silent_save").or_else(|| {
+                        file_config
+                            .get("hooks")
+                            .and_then(|v| v.get("silent_save"))
+                            .and_then(|v| v.as_bool())
+                    }) {
+                        self.hook_silent_save = value;
+                    }
+                    if let Some(value) =
+                        json_bool(&file_config, "hook_desktop_toast").or_else(|| {
+                            file_config
+                                .get("hooks")
+                                .and_then(|v| v.get("desktop_toast"))
+                                .and_then(|v| v.as_bool())
+                        })
+                    {
+                        self.hook_desktop_toast = value;
+                    }
+                    if let Some(value) = json_bool(&file_config, "hooks_daemon").or_else(|| {
+                        file_config
+                            .get("hooks")
+                            .and_then(|v| v.get("daemon"))
+                            .and_then(|v| v.as_bool())
+                    }) {
+                        self.hooks_daemon = value;
+                    }
+                    if let Some(value) = file_config
+                        .get("write_routing")
+                        .and_then(|v| v.get("hooks"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(parsed) = value.parse() {
+                            self.hook_write_routing_policy = parsed;
+                        }
+                    }
+                    if let Some(value) = json_bool(&file_config, "eager_warmup") {
+                        self.eager_warmup = value;
+                    }
+                    if let Some(value) = json_bool(&file_config, "mcp_read_only") {
+                        self.mcp_read_only = value;
+                    }
+                    if let Some(value) = json_f64(&file_config, "mcp_idle_hours") {
+                        if value >= 0.0 {
+                            self.mcp_idle_hours = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "mcp_writer_wait_seconds") {
+                        if value >= 0.0 {
+                            self.mcp_writer_wait_seconds = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "mcp_write_stall_warn_seconds") {
+                        if value >= 0.0 {
+                            self.mcp_write_stall_warn_seconds = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "mcp_write_stall_exit_seconds") {
+                        if value >= 0.0 {
+                            self.mcp_write_stall_exit_seconds = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "startup_integrity_max_mb") {
+                        if value >= 0.0 {
+                            self.startup_integrity_max_mb = value;
+                        }
+                    }
+                    if let Some(value) = json_str(&file_config, "mine_pid_file") {
+                        self.mine_pid_file = Some(expand_tilde(&value));
+                    }
+                    if let Some(value) = json_str(&file_config, "log_file") {
+                        self.log_file = Some(expand_tilde(&value));
+                    }
+                    if let Some(value) = json_f64(&file_config, "slow_call_warn_seconds") {
+                        if value >= 0.0 {
+                            self.slow_call_warn_seconds = value;
+                        }
+                    }
+                    if let Some(value) = json_f64(&file_config, "hybrid_rank_vector_weight") {
+                        self.hybrid_vector_weight = value as f32;
+                    }
+                    if let Some(value) = json_f64(&file_config, "hybrid_rank_bm25_weight") {
+                        self.hybrid_bm25_weight = value as f32;
+                    }
+                    if let Some(value) = json_str(&file_config, "hybrid_rank_fusion") {
+                        self.hybrid_fusion = value.to_ascii_lowercase();
+                    }
                     if let Some(wings) = file_config.get("topic_wings").and_then(|v| v.as_array()) {
                         self.topic_wings = wings
                             .iter()
@@ -1062,7 +1563,188 @@ impl MempalaceConfig {
         if let Some(val) = parse_env_usize("MEMPALACE_MAX_BACKUPS") {
             self.max_backups = val;
         }
-        if let Some(val) = first_env(&["MEMPALACE_WRITE_ROUTING", "MEMPALACE_CLI_WRITE_ROUTING"]) {
+
+        if let Some(val) = first_env(&["MEMPALACE_QDRANT_URL", "MEMPALACE_QDRANT_LIVE_URL"]) {
+            self.qdrant_url = Some(val);
+        }
+        if let Some(val) =
+            read_secret_env_or_file("MEMPALACE_QDRANT_API_KEY", "MEMPALACE_QDRANT_API_KEY_FILE")
+                .or_else(|| env_non_empty("MEMPALACE_QDRANT_LIVE_API_KEY"))
+        {
+            self.qdrant_api_key = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_QDRANT_NAMESPACE"]) {
+            self.qdrant_namespace = Some(val);
+        }
+        if let Some(val) = parse_env_u64("MEMPALACE_QDRANT_TIMEOUT") {
+            self.qdrant_timeout_seconds = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_MILVUS_URI"]) {
+            self.milvus_uri = Some(val);
+        }
+        if let Some(val) =
+            read_secret_env_or_file("MEMPALACE_MILVUS_TOKEN", "MEMPALACE_MILVUS_TOKEN_FILE")
+        {
+            self.milvus_token = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_MILVUS_DB_NAME"]) {
+            self.milvus_db_name = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_MILVUS_NAMESPACE"]) {
+            self.milvus_namespace = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_MILVUS_CONSISTENCY_LEVEL"]) {
+            self.milvus_consistency_level = match val.to_ascii_lowercase().as_str() {
+                "strong" => "Strong".into(),
+                "session" => "Session".into(),
+                "bounded" => "Bounded".into(),
+                "eventually" => "Eventually".into(),
+                _ => val,
+            };
+        }
+        if let Some(val) =
+            read_secret_env_or_file("MEMPALACE_PGVECTOR_DSN", "MEMPALACE_PGVECTOR_DSN_FILE")
+                .or_else(|| env_non_empty("MEMPALACE_PGVECTOR_LIVE_DSN"))
+                .or_else(|| env_non_empty("MEMPALACE_PGVECTOR_LIVE_URL"))
+        {
+            self.pgvector_dsn = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_PGVECTOR_NAMESPACE"]) {
+            self.pgvector_namespace = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_PGVECTOR_SHARED_NAMESPACE"]) {
+            self.pgvector_shared_namespace = Some(val);
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_EMBEDDINGGEMMA_BATCH_SIZE") {
+            self.embeddinggemma_batch_size = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_EMBEDDINGGEMMA2_BATCH_SIZE") {
+            if (1..=1024).contains(&val) {
+                self.embeddinggemma2_batch_size = Some(val);
+            }
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_EMBEDDINGGEMMA2_DIMENSION") {
+            if matches!(val, 768 | 512 | 256 | 128) {
+                self.embeddinggemma2_dimension = val;
+            }
+        }
+        if let Some(val) = first_env(&["MEMPALACE_EMBEDDINGGEMMA2_MODALITIES"]) {
+            let normalized = val.to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "text" | "text+vision" | "text+audio" | "all"
+            ) {
+                self.embeddinggemma2_modalities = normalized;
+            }
+        }
+        if let Some(val) = first_env(&["MEMPALACE_EMBEDDINGGEMMA2_REVISION"]) {
+            let normalized = val.to_ascii_lowercase();
+            if normalized.len() == 40 && normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+                self.embeddinggemma2_revision = normalized;
+            }
+        }
+        if let Some(val) = first_env(&["MEMPALACE_LLM_ENDPOINT"]) {
+            self.llm_endpoint = Some(val);
+        }
+        if let Some(val) = read_secret_env_or_file("MEMPALACE_LLM_KEY", "MEMPALACE_LLM_KEY_FILE") {
+            self.llm_key = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_LLM_MODEL"]) {
+            self.llm_model = Some(val);
+        }
+        if let Some(val) = parse_env_bool("MEMPALACE_ACCEPT_EXTERNAL_LLM") {
+            self.accept_external_llm = val;
+        }
+        if let Some(val) = parse_env_bool("MEMPALACE_CONVO_SPELLCHECK") {
+            self.convo_spellcheck = val;
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_TOPIC_TUNNEL_MIN_COUNT") {
+            self.topic_tunnel_min_count = val.max(1);
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_KG_HALLWAY_MIN_COUNT") {
+            self.hallway_min_count = val.max(1);
+        }
+        if let Some(val) = parse_env_usize("MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS") {
+            self.hallway_auto_max_wing_drawers = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_POST_MINE_INTEGRITY_CHECK"]) {
+            let normalized = val.to_ascii_lowercase();
+            if matches!(normalized.as_str(), "scoped" | "full") {
+                self.post_mine_integrity_check = normalized;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_INTEGRITY_FULL_CHECK_INTERVAL_HOURS") {
+            if val >= 0.0 {
+                self.integrity_full_check_interval_hours = val;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_MIN_FREE_DISK_MB") {
+            if val >= 0.0 {
+                self.min_free_disk_mb = val;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_HNSW_MAX_LINK_RATIO") {
+            if val >= 0.0 {
+                self.hnsw_max_link_ratio = val;
+            }
+        }
+        if let Some(val) = first_env(&["MEMPALACE_SEARCH_RERANKER"]) {
+            self.search_reranker = Some(val);
+        }
+        if let Some(val) = first_env(&["MEMPALACE_LANG", "MEMPAL_LANG"]) {
+            self.lang = Some(val);
+        }
+        if let Some(val) = parse_env_bool("MEMPALACE_HOOKS_DAEMON") {
+            self.hooks_daemon = val;
+        }
+        if let Some(val) = first_env(&["MEMPALACE_HOOK_WRITE_ROUTING"]) {
+            if let Ok(parsed) = val.parse() {
+                self.hook_write_routing_policy = parsed;
+            }
+        }
+        if let Some(val) = parse_env_bool("MEMPALACE_EAGER_WARMUP") {
+            self.eager_warmup = val;
+        }
+        if let Some(val) = parse_env_bool("MEMPALACE_MCP_READ_ONLY") {
+            self.mcp_read_only = val;
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_MCP_IDLE_HOURS") {
+            if val >= 0.0 {
+                self.mcp_idle_hours = val;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_MCP_WRITER_WAIT_SECONDS") {
+            if val >= 0.0 {
+                self.mcp_writer_wait_seconds = val;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_MCP_WRITE_STALL_WARN_SECS") {
+            if val >= 0.0 {
+                self.mcp_write_stall_warn_seconds = val;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_MCP_WRITE_STALL_EXIT_SECS") {
+            if val >= 0.0 {
+                self.mcp_write_stall_exit_seconds = val;
+            }
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_STARTUP_INTEGRITY_MAX_MB") {
+            if val >= 0.0 {
+                self.startup_integrity_max_mb = val;
+            }
+        }
+        if let Some(val) = first_env(&["MEMPALACE_MINE_PID_FILE"]) {
+            self.mine_pid_file = Some(expand_tilde(&val));
+        }
+        if let Some(val) = first_env(&["MEMPALACE_LOG_FILE"]) {
+            self.log_file = Some(expand_tilde(&val));
+        }
+        if let Some(val) = parse_env_f64("MEMPALACE_SLOW_CALL_WARN_SECS") {
+            if val >= 0.0 {
+                self.slow_call_warn_seconds = val;
+            }
+        }
+        if let Some(val) = first_env(&["MEMPALACE_CLI_WRITE_ROUTING", "MEMPALACE_WRITE_ROUTING"]) {
             if let Ok(parsed) = std::str::FromStr::from_str(&val) {
                 self.write_routing_policy = parsed;
             }
