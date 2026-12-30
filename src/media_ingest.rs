@@ -679,6 +679,10 @@ pub enum MediaIngestionMode {
     MetadataOnlyDegraded,
 }
 
+fn is_vector_space_conflict(err: &MediaAssetError) -> bool {
+    err.message.contains("Rebuild the media index")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MediaIngestReport {
     pub seen: usize,
@@ -704,7 +708,11 @@ pub fn ingest_media_source(
         match embedder {
             Some(embedder) => match store_media_asset(&asset, index, embedder) {
                 Ok(count) => report.stored += count,
-                Err(err) if mode == MediaIngestionMode::MetadataOnlyDegraded && err.is_setup() => {
+                Err(err)
+                    if mode == MediaIngestionMode::MetadataOnlyDegraded
+                        && err.is_setup()
+                        && !is_vector_space_conflict(&err) =>
+                {
                     index.upsert_degraded(&asset, &err.message)?;
                     report.degraded += 1;
                 }

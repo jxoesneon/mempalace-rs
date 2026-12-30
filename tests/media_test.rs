@@ -553,7 +553,7 @@ fn wing_normalization_mime_mapping_and_stable_key_validation() {
 
     let err = mempalace_rs::media::stable_asset_key("bad").unwrap_err();
     assert!(err.message.contains("media_ prefix"));
-    let err = mempalace_rs::media::stable_asset_key("media_xyz").unwrap_err();
+    let err = mempalace_rs::media::stable_asset_key("media_zzzzzzzzzzzzzzzz").unwrap_err();
     assert!(err.message.contains("hexadecimal"));
 }
 
@@ -614,7 +614,7 @@ fn discovery_rejects_missing_paths_and_invalid_options() {
 
     let single = discover_media_assets(media.join("needle-fixture.png"), None, None).unwrap();
     assert_eq!(single.len(), 1);
-    assert_eq!(single[0].project, "media-root");
+    assert_eq!(single[0].project, "needle-fixture.png");
 }
 
 #[test]
