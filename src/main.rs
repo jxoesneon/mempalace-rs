@@ -126,6 +126,16 @@ enum Commands {
         limit: Option<usize>,
         #[arg(long, help = "Log to stdout instead of writing to storage")]
         dry_run: bool,
+        #[arg(
+            long,
+            help = "Use a registered source adapter (currently: media); cannot be combined with --mode"
+        )]
+        source: Option<String>,
+        #[arg(
+            long,
+            help = "Associate media assets with an existing drawer (--source media only)"
+        )]
+        related_drawer_id: Option<String>,
     },
     #[command(about = "Inspect or update palace-level operational metadata")]
     Palace {
@@ -164,6 +174,15 @@ enum Commands {
             help = "Maximum cosine distance (lower is stricter; <= 0 disables)"
         )]
         max_distance: Option<f32>,
+        #[arg(long, help = "Include local media assets using shared cosine ranking")]
+        include_media: bool,
+        #[arg(
+            long,
+            value_parser = ["search", "code"],
+            default_value = "search",
+            help = "Use the multimodal code retrieval prompt shape (default: search)"
+        )]
+        query_task: String,
     },
     #[command(about = "Rebuild the vector index from SQLite metadata")]
     Repair {
@@ -2877,7 +2896,102 @@ async fn run_app(cli: Cli) -> Result<()> {
             agent,
             limit,
             dry_run,
+            source,
+            related_drawer_id,
         } => {
+            if source.is_some() && mode.is_some() {
+                return Err(anyhow!("--source cannot be combined with --mode"));
+            }
+            if let Some(source_name) = source {
+                if source_name != "media" {
+                    return Err(anyhow!(
+                        "Unknown source adapter '{}'. Available adapters: media",
+                        source_name
+                    ));
+                }
+                if agent.is_some() || limit.is_some() || no_gitignore || include_ignored {
+                    return Err(anyhow!(
+                        "--agent, --limit, --no-gitignore, and --include-ignored are not supported with --source media"
+                    ));
+                }
+                if let Some(drawer_id) = related_drawer_id.as_deref() {
+                    let drawer_id_num = drawer_id.parse::<i64>().map_err(|_| {
+                        anyhow!(
+                            "related drawer '{}' does not exist in this palace",
+                            drawer_id
+                        )
+                    })?;
+                    let conn = Connection::open_with_flags(
+                        config.vectors_db_path(),
+                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(|_| {
+                        anyhow!(
+                            "related drawer '{}' does not exist in this palace",
+                            drawer_id
+                        )
+                    })?;
+                    let exists = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
+                            rusqlite::params![drawer_id_num],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if !exists {
+                        return Err(anyhow!(
+                            "related drawer '{}' does not exist in this palace; index the drawer first or omit --related-drawer-id",
+                            drawer_id
+                        ));
+                    }
+                }
+                if dry_run {
+                    let assets = mempalace_rs::media_ingest::discover_media_assets(
+                        &dir,
+                        wing.as_deref(),
+                        related_drawer_id.as_deref(),
+                    )?;
+                    println!(
+                        "  Source adapter 'media': {} media asset(s) would be written.",
+                        assets.len()
+                    );
+                    return Ok(());
+                }
+                let media_index = mempalace_rs::media_ingest::MediaIndex::open_for_config(&config)?;
+                let media_embedder =
+                    mempalace_rs::media_ingest::production_media_embedder(&config)?;
+                let report = mempalace_rs::media_ingest::ingest_media_source(
+                    &dir,
+                    &media_index,
+                    media_embedder
+                        .as_ref()
+                        .map(|embedder| embedder as &dyn mempalace_rs::media::MediaEmbedder),
+                    wing.as_deref(),
+                    related_drawer_id.as_deref(),
+                    mempalace_rs::media_ingest::MediaIngestionMode::MetadataOnlyDegraded,
+                )?;
+                if report.degraded > 0 && report.stored == 0 {
+                    println!(
+                        "  Source adapter 'media': {} media asset(s) written in metadata-only degraded mode ({} native failure(s)).",
+                        report.degraded,
+                        report.failures.len()
+                    );
+                } else {
+                    println!(
+                        "  Source adapter 'media': {} media asset(s) written ({} native, {} metadata-only degraded).",
+                        report.stored + report.degraded,
+                        report.stored,
+                        report.degraded
+                    );
+                }
+                return Ok(());
+            }
+            if related_drawer_id.is_some() {
+                return Err(anyhow!(
+                    "--related-drawer-id is supported only with --source media"
+                ));
+            }
             let storage = open_storage(&config)?;
             let m = mode.unwrap_or_else(|| "projects".to_string());
             match m.to_ascii_lowercase().as_str() {
@@ -2969,6 +3083,8 @@ async fn run_app(cli: Cli) -> Result<()> {
             before,
             source_file,
             max_distance,
+            include_media,
+            query_task,
         } => {
             let searcher = Searcher::new(config.clone());
             let strategy = SearchStrategy::from_str(&strategy).map_err(anyhow::Error::msg)?;
@@ -2980,10 +3096,48 @@ async fn run_app(cli: Cli) -> Result<()> {
                 max_distance,
                 ..SearchOptions::default()
             };
-            let result = searcher
-                .search_with_options(&query, wing, room, results, options)
-                .await?;
-            println!("{}", result);
+            if include_media {
+                let mut text_options = options.clone();
+                text_options.strategy = SearchStrategy::Vector;
+                let text_results = searcher
+                    .search_memories_with_options(
+                        &query,
+                        wing.clone(),
+                        room.clone(),
+                        results,
+                        text_options,
+                    )
+                    .await?;
+                let media_embedder =
+                    mempalace_rs::media_ingest::production_media_embedder(&config)?;
+                let media_index =
+                    mempalace_rs::media_ingest::MediaIndex::open_for_config(&config).ok();
+                let merged = mempalace_rs::media_search::search_with_media(
+                    mempalace_rs::media_search::MediaSearchRequest {
+                        query: &query,
+                        text_results,
+                        index: media_index.as_ref(),
+                        embedder: media_embedder
+                            .as_ref()
+                            .map(|embedder| embedder as &dyn mempalace_rs::media::MediaEmbedder),
+                        wing: wing.as_deref(),
+                        room: room.as_deref(),
+                        n_results: results,
+                        include_media,
+                        query_task: &query_task,
+                        options,
+                    },
+                )?;
+                println!(
+                    "{}",
+                    mempalace_rs::media_search::format_media_search_results(&merged)
+                );
+            } else {
+                let result = searcher
+                    .search_with_options(&query, wing, room, results, options)
+                    .await?;
+                println!("{}", result);
+            }
         }
         Commands::Repair {
             mode,

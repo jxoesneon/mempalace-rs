@@ -816,7 +816,9 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                     "since": { "type": "string", "description": "Inclusive ISO date/datetime lower bound" },
                     "before": { "type": "string", "description": "Exclusive ISO date/datetime upper bound" },
                     "max_distance": { "type": "number", "description": "Optional cosine distance cutoff (0=identical, 2=opposite)" },
-                    "candidate_strategy": { "type": "string", "enum": ["vector", "union", "lexical"], "default": "vector" }
+                    "candidate_strategy": { "type": "string", "enum": ["vector", "union", "lexical"], "default": "vector" },
+                    "include_media": { "type": "boolean", "default": false, "description": "Opt in to shared-cosine local media asset results" },
+                    "query_task": { "type": "string", "enum": ["search", "code"], "default": "search", "description": "Multimodal query task prompt shape" }
                 },
                 "required": ["query"]
             }
@@ -1652,19 +1654,39 @@ impl McpServer {
 
         let max_distance = options.max_distance;
         let comparison_options = options.clone();
+        let include_media = args
+            .get("include_media")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut retrieval_options = options;
+        if include_media {
+            retrieval_options.strategy = SearchStrategy::Vector;
+        }
         let mut results = self
             .searcher
-            .search_memories_with_options(query, wing.clone(), room.clone(), limit, options)
+            .search_memories_with_options(
+                query,
+                wing.clone(),
+                room.clone(),
+                limit,
+                retrieval_options,
+            )
             .await?;
 
         if let Some(cutoff) = max_distance {
             let mut filtered_count = 0usize;
             if cutoff > 0.0 && strategy == SearchStrategy::Vector {
-                let mut unfiltered_options = comparison_options;
+                let mut unfiltered_options = comparison_options.clone();
                 unfiltered_options.max_distance = None;
                 let unfiltered = self
                     .searcher
-                    .search_memories_with_options(query, wing, room, limit, unfiltered_options)
+                    .search_memories_with_options(
+                        query,
+                        wing.clone(),
+                        room.clone(),
+                        limit,
+                        unfiltered_options,
+                    )
                     .await?;
                 let before_len = unfiltered["results"].as_array().map_or(0, Vec::len);
                 let after_len = results["results"].as_array().map_or(0, Vec::len);
@@ -1672,6 +1694,30 @@ impl McpServer {
             }
             results["filtered_by_max_distance"] = json!(filtered_count);
             results["max_distance"] = json!(cutoff);
+        }
+
+        if include_media {
+            let query_task = args
+                .get("query_task")
+                .and_then(Value::as_str)
+                .unwrap_or("search");
+            let media_embedder = crate::media_ingest::production_media_embedder(&self.config)?;
+            let media_index = crate::media_ingest::MediaIndex::open_for_config(&self.config).ok();
+            results =
+                crate::media_search::search_with_media(crate::media_search::MediaSearchRequest {
+                    query,
+                    text_results: results,
+                    index: media_index.as_ref(),
+                    embedder: media_embedder
+                        .as_ref()
+                        .map(|embedder| embedder as &dyn crate::media::MediaEmbedder),
+                    wing: wing.as_deref(),
+                    room: room.as_deref(),
+                    n_results: limit,
+                    include_media: true,
+                    query_task,
+                    options: comparison_options,
+                })?;
         }
 
         Ok(results)
