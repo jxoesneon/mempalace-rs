@@ -225,6 +225,38 @@ impl Dialect {
         }
     }
 
+    /// Load entity mappings from a JSON config file, matching upstream
+    /// `mempalace.dialect.Dialect.from_config`.
+    ///
+    /// Config format:
+    /// `{ "entities": {"Alice": "ALC"}, "skip_names": ["Gandalf"] }`
+    pub fn from_config(config_path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = config_path.as_ref();
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            anyhow::anyhow!("failed to read entity config {}: {}", path.display(), e)
+        })?;
+        let value: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            anyhow::anyhow!("failed to parse entity config {}: {}", path.display(), e)
+        })?;
+        let entities = value
+            .get("entities")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|code| (k.clone(), code.to_string())))
+                    .collect::<HashMap<String, String>>()
+            });
+        let skip_names = value
+            .get("skip_names")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<String>>()
+            });
+        Ok(Self::new(entities, skip_names))
+    }
+
     /// Phase 4: construct a Dialect with an external emotion dictionary merged
     /// on top of the built-in map.
     pub fn with_custom_emotions(

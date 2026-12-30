@@ -8,12 +8,12 @@
 //! unless explicitly requested, and every endpoint requires the per-palace
 //! bearer token.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use axum::extract::DefaultBodyLimit;
@@ -32,6 +32,7 @@ pub const DAEMON_HOST: &str = "127.0.0.1";
 pub const TERMINAL_JOB_STATES: [&str; 3] = ["succeeded", "failed", "cancelled"];
 const MAX_ATTEMPTS: i64 = 3;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const DEFAULT_LOCK_DEFER_BACKOFF: Duration = Duration::from_secs(60);
 
 /// A queued daemon job, modeled on upstream `mempalace.daemon.QueueStore`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -102,6 +103,12 @@ pub struct DaemonEndpoint {
     pub pid: u32,
     pub palace_path: String,
     pub started_at: String,
+}
+
+impl DaemonEndpoint {
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}:{}{}", self.host, self.port, path)
+    }
 }
 
 pub fn daemon_endpoint_path(state_dir: &Path) -> PathBuf {
@@ -333,11 +340,11 @@ impl QueueStore {
     pub fn claim_next(&self, exclude: &HashSet<String>) -> Result<Option<DaemonJob>> {
         let conn = self.conn.lock().expect("queue mutex poisoned");
         let sql = format!(
-            "SELECT {} FROM jobs WHERE state = 'queued' ORDER BY priority DESC, created_at ASC LIMIT 20",
+            "SELECT {} FROM jobs WHERE state = 'queued' ORDER BY priority DESC, created_at ASC LIMIT ?1",
             Self::JOB_COLUMNS
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], Self::parse_job)?;
+        let rows = stmt.query_map(params![(exclude.len() + 20) as i64], Self::parse_job)?;
         for row in rows {
             let job = row?;
             if exclude.contains(&job.id) {
@@ -369,6 +376,22 @@ impl QueueStore {
                 error.map(|e| serde_json::to_string(&e)).transpose()?,
                 now_iso()
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Return a running job to the queued state without consuming an attempt.
+    /// This is the upstream daemon's lock-contention deferral: the contended
+    /// write is not a terminal failure and is retried after caller-side backoff.
+    pub fn defer(&self, id: &str, message: &str, error_class: &str) -> Result<()> {
+        let error = serde_json::to_string(&json!({
+            "error_class": error_class,
+            "message": message,
+        }))?;
+        let conn = self.conn.lock().expect("queue mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET state='queued', attempts=MAX(attempts-1,0), started_at=NULL, error_json=?2 WHERE id=?1 AND state='running'",
+            params![id, error],
         )?;
         Ok(())
     }
@@ -599,6 +622,20 @@ async fn execute_daemon_job(
     crate::service::execute_job(kind, payload, palace_path, config_dir).await
 }
 
+/// Seconds a lock-refused job cools off before the worker re-claims it.
+///
+/// Mirrors upstream `LOCK_DEFER_BACKOFF_SECONDS`: positive finite values are
+/// honored, while missing, malformed, zero, negative, or non-finite values use
+/// the 60-second default so an operator typo cannot spin or strand the queue.
+fn lock_defer_backoff() -> Duration {
+    std::env::var("MEMPALACE_DAEMON_LOCK_BACKOFF_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .and_then(|value| Duration::try_from_secs_f64(value).ok())
+        .unwrap_or(DEFAULT_LOCK_DEFER_BACKOFF)
+}
+
 async fn daemon_worker(state: DaemonHttpState) {
     let _ = state.store.recover_running();
     let retention_days = std::env::var("MEMPALACE_DAEMON_RETENTION_DAYS")
@@ -609,11 +646,15 @@ async fn daemon_worker(state: DaemonHttpState) {
     if let Err(err) = state.store.prune_terminal(retention_days) {
         tracing::warn!("daemon terminal-job pruning failed: {}", err);
     }
+    let mut deferred_until: HashMap<String, Instant> = HashMap::new();
     loop {
         if state.shutdown_requested.load(Ordering::SeqCst) {
             break;
         }
-        let job = match state.store.claim_next(&HashSet::new()) {
+        let now = Instant::now();
+        deferred_until.retain(|_, until| *until > now);
+        let excluded: HashSet<String> = deferred_until.keys().cloned().collect();
+        let job = match state.store.claim_next(&excluded) {
             Ok(Some(job)) => job,
             Ok(None) => {
                 tokio::select! {
@@ -639,10 +680,44 @@ async fn daemon_worker(state: DaemonHttpState) {
         )
         .await;
         let success = result["success"].as_bool().unwrap_or(false);
+        let error_value = result.get("error");
+        let error_class = result
+            .get("error_class")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                error_value
+                    .and_then(|error| error.get("error_class"))
+                    .and_then(Value::as_str)
+            });
+        if !success && error_class == Some(crate::write_routing::LOCK_REFUSAL_ERROR_CLASS) {
+            let message = error_value
+                .and_then(|error| {
+                    if error.is_string() {
+                        error.as_str()
+                    } else {
+                        error.get("message").and_then(Value::as_str)
+                    }
+                })
+                .unwrap_or("palace write lock is held by another process");
+            if let Err(err) = state.store.defer(
+                &job.id,
+                message,
+                crate::write_routing::LOCK_REFUSAL_ERROR_CLASS,
+            ) {
+                tracing::error!("daemon queue lock deferral failed for {}: {}", job.id, err);
+            } else {
+                deferred_until.insert(job.id.clone(), Instant::now() + lock_defer_backoff());
+            }
+            *state.active_job.lock().expect("active job mutex poisoned") = None;
+            continue;
+        }
+
         let error = if success {
             None
+        } else if let Some(error) = error_value.filter(|error| error.is_object()) {
+            Some(error.clone())
         } else {
-            Some(json!({"message": result["error"].as_str().unwrap_or("job failed")}))
+            Some(json!({"message": error_value.and_then(Value::as_str).unwrap_or("job failed")}))
         };
         if let Err(err) = state.store.finish(
             &job.id,

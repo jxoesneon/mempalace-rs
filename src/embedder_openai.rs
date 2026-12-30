@@ -281,6 +281,14 @@ impl Embedder for OpenAiCompatEmbedder {
         }
         block_on_embedding(self.embed_batch_async(texts))
     }
+
+    fn model_name(&self) -> String {
+        "openai-compat".to_string()
+    }
+
+    fn dimensions(&self) -> usize {
+        self.settings.dimensions
+    }
 }
 
 #[cfg(test)]
