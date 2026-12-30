@@ -479,15 +479,19 @@ pub fn prune_orphans(
                 "SELECT id, wing, room, source_file, {metadata_column} FROM memories                  WHERE source_file IS NOT NULL AND wing = ?1 ORDER BY id"
             );
             let mut stmt = conn.prepare(&sql)?;
-            stmt.query_map(params![wing], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let mapped = stmt
+                .query_map(params![wing], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            mapped
         } else {
             let sql = format!(
                 "SELECT id, wing, room, source_file, {metadata_column} FROM memories                  WHERE source_file IS NOT NULL ORDER BY id"
             );
             let mut stmt = conn.prepare(&sql)?;
-            stmt.query_map([], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            let mapped = stmt
+                .query_map([], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            mapped
         }
     };
 
