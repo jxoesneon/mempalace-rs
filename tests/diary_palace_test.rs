@@ -1,3 +1,4 @@
+use mempalace_rs::compress::{compress_drawers, CompressOptions};
 use mempalace_rs::config::MempalaceConfig;
 use mempalace_rs::diary::{self, Diary};
 use mempalace_rs::searcher::Searcher;
@@ -173,4 +174,76 @@ fn palace_diary_write_honors_configured_embedder_identity() {
         entries.is_empty(),
         "mismatched diary write was partially filed"
     );
+}
+
+#[test]
+fn contended_compress_and_diary_writes_share_writer_lock_domain() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = test_config(temp.path());
+    fs::create_dir_all(&config.config_dir).unwrap();
+
+    let mut vectors =
+        mempalace_rs::vector_storage::VectorStorage::open_for_config(&config).unwrap();
+    vectors
+        .add_memory(
+            "Alice wrote a durable local memory note about offline search and retrieval quality.",
+            "compress_wing",
+            "notes",
+            Some("compress-fixture.md"),
+            Some(1.0),
+        )
+        .unwrap();
+    vectors.save_index_for_config(&config).unwrap();
+    drop(vectors);
+
+    let contention = mempalace_rs::write_routing::try_acquire_write_lock(&config).unwrap();
+    let compress_err = compress_drawers(
+        &config,
+        CompressOptions {
+            wing: Some("compress_wing".to_string()),
+            dry_run: false,
+            config_path: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        compress_err.chain().any(|cause| cause
+            .downcast_ref::<mempalace_rs::write_routing::WriteLockHeld>()
+            .is_some()),
+        "compression did not surface the shared writer-lock error: {compress_err}"
+    );
+    let diary_err = diary::write_palace_diary(
+        &config,
+        "lock-agent",
+        "concurrent checkpoint bytes must wait for compression",
+        "checkpoint",
+        Some("compress_wing"),
+    )
+    .unwrap_err();
+    assert!(
+        diary_err.chain().any(|cause| cause
+            .downcast_ref::<mempalace_rs::write_routing::WriteLockHeld>()
+            .is_some()),
+        "diary write did not surface the shared writer-lock error: {diary_err}"
+    );
+    drop(contention);
+
+    let report = compress_drawers(
+        &config,
+        CompressOptions {
+            wing: Some("compress_wing".to_string()),
+            dry_run: false,
+            config_path: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.compressed, 1);
+    diary::write_palace_diary(
+        &config,
+        "lock-agent",
+        "checkpoint bytes written after compression lock release",
+        "checkpoint",
+        Some("compress_wing"),
+    )
+    .unwrap();
 }
