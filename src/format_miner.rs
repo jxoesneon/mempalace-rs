@@ -1,9 +1,9 @@
 //! Binary document format miner for MemPalace.
 //!
 //! Extracts plain text from binary office formats (DOCX, XLSX, PPTX, EPUB, RTF)
-//! using pure-Rust ZIP and XML parsing. PDF is currently a stub that reports
-//! a missing format dependency so the file can be re-mined once a transformer
-//! is added.
+//! using pure-Rust ZIP and XML parsing. PDF text extraction is available through
+//! the optional pure-Rust `pdf` feature; without that feature PDF files report
+//! `skip:missing_format_deps` just like upstream's optional extract extra.
 //!
 //! Architecture mirrors the Python `format_miner.py` module:
 //!
@@ -239,8 +239,10 @@ pub fn extract_text_with_options<P: AsRef<Path>>(
         ".pptx" => extract_pptx(p),
         ".epub" => extract_epub(p),
         ".rtf" => extract_rtf(p),
+        #[cfg(feature = "pdf")]
+        ".pdf" => extract_pdf(p),
+        #[cfg(not(feature = "pdf"))]
         ".pdf" => {
-            // PDF is intentionally a stub in this pure-Rust implementation.
             tracing::info!("skip:missing_format_deps {}", p.display());
             Ok((None, ExtractionStatus::SkipMissingFormatDeps))
         }
@@ -314,6 +316,20 @@ pub fn scan_formats<P: AsRef<Path>>(directory: P) -> Vec<PathBuf> {
 
     found.sort();
     found
+}
+
+/// Extract text from a PDF file with the optional pure-Rust pdf-extract crate.
+///
+/// The dependency is feature-gated because font parsing is comparatively heavy
+/// and MemPalace remains offline-first: enabling it never adds a network service,
+/// only a local transformer equivalent to upstream's optional MarkItDown extra.
+#[cfg(feature = "pdf")]
+fn extract_pdf(path: &Path) -> Result<(Option<String>, ExtractionStatus)> {
+    match pdf_extract::extract_text(path) {
+        Ok(text) if !text.trim().is_empty() => Ok((Some(text), ExtractionStatus::Ok)),
+        Ok(_) => Ok((None, ExtractionStatus::SkipExtractionError)),
+        Err(err) => Err(anyhow::anyhow!("pdf extraction failed: {err}")),
+    }
 }
 
 /// Extract text from a DOCX file.
@@ -1109,6 +1125,7 @@ mod tests {
         assert!(text.unwrap().contains("Hello from RTF"));
     }
 
+    #[cfg(not(feature = "pdf"))]
     #[test]
     fn test_extract_pdf_stub() {
         let tmp = tempfile::tempdir().unwrap();

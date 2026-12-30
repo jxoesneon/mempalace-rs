@@ -67,11 +67,13 @@ tower-service = { version = "0.3.3" }
 # Optional external vector-service clients. These are never part of the
 # offline-first default build.
 postgres = { version = "0.19.14", optional = true }
+pdf-extract = { version = "0.12.1", optional = true }
 
 [features]
 default = []
 qdrant = []
 pgvector = ["dep:postgres"]
+pdf = ["dep:pdf-extract"]
 
 [[bin]]
 name = "update-benchmarks"

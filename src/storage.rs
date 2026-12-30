@@ -654,6 +654,17 @@ impl Storage {
             }
 
             if cluster.len() > 1 {
+                // Retention classes are part of prune ownership: conversation,
+                // diary, sweep, and manual drawers are user memory rather than
+                // reproducible index rows. Never merge away or rewrite them as
+                // a side effect of semantic duplicate pruning.
+                let has_preserved = cluster
+                    .iter()
+                    .any(|record| vs.is_memory_preserved(record.id).unwrap_or(false));
+                if has_preserved {
+                    continue;
+                }
+
                 report.clusters_found += 1;
                 report.merged += cluster.len() - 1;
 
