@@ -851,7 +851,9 @@ pub fn production_media_embedder(
     if model != fastembed::EmbeddingModel::ClipVitB32 || config.embedding_dimensions != 512 {
         return Ok(None);
     }
-    let (text_embedder, identity) = crate::embedder::embedder_for_config(config)?;
+    let Ok((text_embedder, identity)) = crate::embedder::embedder_for_config(config) else {
+        return Ok(None);
+    };
     if identity.dimensions != 512 {
         return Ok(None);
     }
