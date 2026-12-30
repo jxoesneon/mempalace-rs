@@ -1,8 +1,10 @@
 use mempalace_rs::config::MempalaceConfig;
-use mempalace_rs::daemon::{start_http_queue, Daemon, DaemonConfig, DaemonHttpConfig};
+use mempalace_rs::daemon::{
+    start_http_queue, wait_for_job, Daemon, DaemonConfig, DaemonHttpConfig,
+};
 use mempalace_rs::hook_automation;
 use mempalace_rs::searcher::Searcher;
-use mempalace_rs::write_routing::WriteRoutingPolicy;
+use mempalace_rs::write_routing::{try_acquire_write_lock, WriteRoutingPolicy};
 use serde_json::json;
 use std::fs;
 use std::time::Duration;
@@ -435,4 +437,177 @@ fn pid_slots_dedupe_live_targets_and_reclaim_dead_ones() {
     assert!(hook_automation::claim_pid_slot(&state, "same-target")
         .unwrap()
         .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_worker_waits_for_shared_writer_lock() {
+    let _env_guard = ENV_LOCK.lock().await;
+    std::env::set_var("MEMPALACE_HOOK_NO_SPAWN", "1");
+    std::env::remove_var("MEMPAL_DIR");
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("lock_project");
+    fs::create_dir_all(&project).unwrap();
+    let config = test_config(temp.path());
+    fs::create_dir_all(&config.config_dir).unwrap();
+    let transcript = temp.path().join("lock-session.jsonl");
+    write_transcript(&transcript, &project);
+    let payload = json!({
+        "session_id": "lock-retry-session",
+        "transcript_path": transcript.to_string_lossy(),
+        "stop_hook_active": false
+    });
+    let output =
+        hook_automation::handle_hook_input("stop", "claude-code", &payload, &config).unwrap();
+    assert!(output["systemMessage"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("checkpoint queued"));
+
+    let checkpoint_path =
+        hook_automation::hook_state_dir(&config).join("diary_checkpoint_lock-retry-session.json");
+    let mut checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
+    checkpoint["ingest_transcript"] = json!("");
+    fs::write(
+        &checkpoint_path,
+        serde_json::to_vec_pretty(&checkpoint).unwrap(),
+    )
+    .unwrap();
+
+    let contention = try_acquire_write_lock(&config).unwrap();
+    let worker_config = config.clone();
+    let worker_path = checkpoint_path.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(hook_automation::process_diary_checkpoint_file(
+            &worker_path,
+            &worker_config,
+        ))
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        checkpoint_path.exists(),
+        "checkpoint completed despite the shared writer lock being held"
+    );
+    drop(contention);
+
+    assert!(
+        worker.await.unwrap().unwrap(),
+        "checkpoint worker did not file after the shared writer lock was released"
+    );
+    let entries =
+        mempalace_rs::diary::read_palace_diary(&config, "claude", 10, Some("lock_project"))
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    std::env::remove_var("MEMPALACE_HOOK_NO_SPAWN");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_diary_write_defers_on_shared_writer_lock_then_retries() {
+    let _env_guard = ENV_LOCK.lock().await;
+    std::env::set_var("MEMPALACE_HOOK_NO_SPAWN", "1");
+    std::env::set_var("MEMPALACE_DAEMON_LOCK_BACKOFF_SECONDS", "0.2");
+    std::env::remove_var("MEMPAL_DIR");
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("daemon_lock_project");
+    fs::create_dir_all(&project).unwrap();
+    let mut config = test_config(temp.path());
+    config.write_routing_policy = WriteRoutingPolicy::Prefer;
+    fs::create_dir_all(&config.config_dir).unwrap();
+    let transcript = temp.path().join("daemon-lock-session.jsonl");
+    write_transcript(&transcript, &project);
+
+    let palace_path = std::path::absolute(config.resolved_palace_path()).unwrap();
+    let state_dir = Daemon::new(DaemonConfig::new(&palace_path, &config.config_dir))
+        .state_dir()
+        .to_path_buf();
+    let handle = start_http_queue(DaemonHttpConfig {
+        palace_path,
+        state_dir,
+        port: 0,
+        config_dir: Some(config.config_dir.clone()),
+    })
+    .await
+    .unwrap();
+
+    let contention = try_acquire_write_lock(&config).unwrap();
+    let payload = json!({
+        "session_id": "daemon-lock-session",
+        "transcript_path": transcript.to_string_lossy(),
+        "stop_hook_active": false
+    });
+    let output =
+        hook_automation::handle_hook_input("stop", "claude-code", &payload, &config).unwrap();
+    assert!(output["systemMessage"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("checkpoint queued"));
+
+    let checkpoint_path =
+        hook_automation::hook_state_dir(&config).join("diary_checkpoint_daemon-lock-session.json");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
+    let job_id = checkpoint["daemon_job_id"].as_str().unwrap().to_string();
+    let client = reqwest::Client::new();
+    let job_url = format!("http://{}/jobs/{job_id}", handle.addr);
+    let mut deferred = false;
+    for _ in 0..100 {
+        let job: serde_json::Value = client
+            .get(&job_url)
+            .bearer_auth(&handle.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job["job"]["state"] == "queued"
+            && job["job"]["error"]["error_class"]
+                == mempalace_rs::write_routing::LOCK_REFUSAL_ERROR_CLASS
+        {
+            deferred = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        deferred,
+        "daemon diary_write job was not deferred with the shared lock refusal class"
+    );
+
+    drop(contention);
+    let endpoint = mempalace_rs::daemon::read_daemon_endpoint(&handle.state_dir).unwrap();
+    let token = mempalace_rs::daemon::read_daemon_token(&handle.state_dir).unwrap();
+    let completed = wait_for_job(&endpoint, &token, &job_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(completed.state, "succeeded");
+
+    assert!(
+        hook_automation::process_diary_checkpoint_file(&checkpoint_path, &config)
+            .await
+            .unwrap(),
+        "checkpoint worker did not observe the daemon diary write"
+    );
+    let entries = mempalace_rs::diary::read_palace_diary(
+        &config,
+        "claude (via MCP)",
+        10,
+        Some("daemon_lock_project"),
+    )
+    .unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "daemon-filed checkpoint diary was not readable"
+    );
+
+    handle.shutdown().await;
+    std::env::remove_var("MEMPALACE_HOOK_NO_SPAWN");
+    std::env::remove_var("MEMPALACE_DAEMON_LOCK_BACKOFF_SECONDS");
 }

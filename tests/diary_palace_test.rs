@@ -102,3 +102,75 @@ async fn palace_diary_chunks_oversized_entries_without_losing_verbatim_text() {
         "chunked diary entry is not wing-scoped searchable: {hits}"
     );
 }
+
+#[test]
+fn palace_diary_write_uses_shared_writer_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = test_config(temp.path());
+    fs::create_dir_all(&config.config_dir).unwrap();
+
+    let contention = mempalace_rs::write_routing::try_acquire_write_lock(&config).unwrap();
+    let err = diary::write_palace_diary(
+        &config,
+        "lock-agent",
+        "locked diary write must not reach the palace",
+        "checkpoint",
+        Some("locked_wing"),
+    )
+    .unwrap_err();
+    assert!(
+        err.chain().any(|cause| cause
+            .downcast_ref::<mempalace_rs::write_routing::WriteLockHeld>()
+            .is_some()),
+        "diary write did not surface the shared writer-lock error: {err}"
+    );
+
+    drop(contention);
+    let write = diary::write_palace_diary(
+        &config,
+        "lock-agent",
+        "unlocked diary write reaches the palace",
+        "checkpoint",
+        Some("locked_wing"),
+    )
+    .unwrap();
+    assert_eq!(write.wing, "locked_wing");
+}
+
+#[test]
+fn palace_diary_write_honors_configured_embedder_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = test_config(temp.path());
+    fs::create_dir_all(&config.config_dir).unwrap();
+    let (_old, recorded) =
+        mempalace_rs::embedder::set_palace_embedder_identity(&config, None, false).unwrap();
+    assert_eq!(
+        recorded,
+        mempalace_rs::embedder::EmbedderIdentity::new("minilm", 384)
+    );
+
+    let mut mismatched = config.clone();
+    mismatched.embedding_model = "openai-compat".into();
+    mismatched.embedding_api_url = Some("http://127.0.0.1:9".into());
+    mismatched.embedding_api_model = Some("mock-embedding".into());
+    mismatched.embedding_dimensions = 768;
+    let err = diary::write_palace_diary(
+        &mismatched,
+        "embedder-agent",
+        "must not be written with the wrong vector identity",
+        "checkpoint",
+        Some("embedder_wing"),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .to_ascii_lowercase()
+            .contains("dimension mismatch"),
+        "diary write did not honor palace_meta embedder dimensions: {err}"
+    );
+    let entries = diary::read_palace_diary(&config, "embedder-agent", 10, None).unwrap();
+    assert!(
+        entries.is_empty(),
+        "mismatched diary write was partially filed"
+    );
+}

@@ -374,7 +374,7 @@ fn open_vectors(
     config: &crate::config::MempalaceConfig,
 ) -> Result<crate::vector_storage::VectorStorage> {
     std::fs::create_dir_all(&config.config_dir)?;
-    crate::vector_storage::VectorStorage::new(config.vectors_db_path(), config.vectors_index_path())
+    crate::vector_storage::VectorStorage::open_for_config(config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,7 +440,8 @@ pub fn write_palace_diary(
     topic: &str,
     wing: Option<&str>,
 ) -> Result<PalaceDiaryWrite> {
-    let _ = migrate_legacy_diary(config)?;
+    let _write_lock = crate::write_routing::try_acquire_write_lock(config)?;
+    let _ = migrate_legacy_diary_locked(config)?;
     // Keep the legacy SQLite container present as a compatibility/backup path,
     // while the searchable palace rows written below remain the primary store.
     ensure_legacy_schema(config)?;
@@ -462,11 +463,11 @@ fn source_exists(db_path: &Path, source: &str) -> bool {
     .is_some()
 }
 
-/// Import legacy `diary.db` rows on first palace use. The SQLite file remains
-/// intact for backup compatibility. Stable `legacy_sqlite_<id>` source URIs
-/// make migration idempotent; `diary_palace_migration.json` is an operator
-/// diagnostic rather than the correctness mechanism.
-pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<usize> {
+type PendingLegacyDiaryEntry = (String, String, String, String);
+
+fn pending_legacy_entries(
+    config: &crate::config::MempalaceConfig,
+) -> Result<Vec<PendingLegacyDiaryEntry>> {
     // Current main stores the compatibility container beside the palace, while
     // pre-parity Rust builds always used `<config_dir>/diary.db`. Scan both so
     // explicit custom palace paths do not strand their old diary. The primary
@@ -522,6 +523,11 @@ pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<u
         );
     }
 
+    Ok(pending)
+}
+
+fn migrate_legacy_diary_locked(config: &crate::config::MempalaceConfig) -> Result<usize> {
+    let pending = pending_legacy_entries(config)?;
     if pending.is_empty() {
         return Ok(0);
     }
@@ -550,6 +556,18 @@ pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<u
         ),
     )?;
     Ok(imported)
+}
+
+/// Import legacy `diary.db` rows on first palace use. The SQLite file remains
+/// intact for backup compatibility. Stable `legacy_sqlite_<id>` source URIs
+/// make migration idempotent; `diary_palace_migration.json` is an operator
+/// diagnostic rather than the correctness mechanism.
+pub fn migrate_legacy_diary(config: &crate::config::MempalaceConfig) -> Result<usize> {
+    if pending_legacy_entries(config)?.is_empty() {
+        return Ok(0);
+    }
+    let _write_lock = crate::write_routing::try_acquire_write_lock(config)?;
+    migrate_legacy_diary_locked(config)
 }
 
 /// Read diary entries from palace drawers, reconstructing chunked entries.

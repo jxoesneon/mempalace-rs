@@ -3,9 +3,9 @@
 //! The foreground hook path is deliberately limited to validation, transcript
 //! counting, payload creation, atomic PID-slot claims, and detaching a worker.
 //! Embedding and mining happen only in that worker, preserving upstream's
-//! sub-500ms hook budget. Heavy writes serialize behind a small palace lock
-//! file; contending workers wait with the same bounded backoff shape as the
-//! Python implementation instead of failing the user's hook.
+//! sub-500ms hook budget. Heavy writes use the shared palace writer lock;
+//! contending checkpoint workers wait with the same bounded backoff shape as
+//! the Python implementation instead of failing the user's hook.
 
 use crate::config::MempalaceConfig;
 use crate::hooks_cli::HooksCli;
@@ -697,61 +697,6 @@ pub fn release_pid_slot(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-struct PalaceLockGuard {
-    path: PathBuf,
-}
-
-impl Drop for PalaceLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn palace_lock_stale(path: &Path) -> bool {
-    let Ok(record) = fs::read_to_string(path) else {
-        return true;
-    };
-    let mut parts = record.split_whitespace();
-    let pid = parts
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())
-        .unwrap_or(0);
-    let started = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .unwrap_or(0);
-    pid == 0 || !pid_alive(pid) || pid_slot_timed_out(started)
-}
-
-fn acquire_palace_lock(config: &MempalaceConfig) -> Result<PalaceLockGuard> {
-    let state_dir = hook_state_dir(config);
-    fs::create_dir_all(&state_dir)?;
-    let path = state_dir.join("palace.write.lock");
-    for delay in [1_u64, 2, 4, 8, 16] {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{} {}", std::process::id(), now_unix());
-                return Ok(PalaceLockGuard { path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if palace_lock_stale(&path) {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-                std::thread::sleep(Duration::from_secs(delay));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            let _ = writeln!(file, "{} {}", std::process::id(), now_unix());
-            Ok(PalaceLockGuard { path })
-        }
-        Err(e) => Err(anyhow!("palace write lock remained held: {e}")),
-    }
-}
-
 fn checkpoint_payload_path(config: &MempalaceConfig, session_id: &str) -> PathBuf {
     hook_state_dir(config).join(format!(
         "diary_checkpoint_{}.json",
@@ -1045,6 +990,42 @@ fn run_project_mine_sync(config: &MempalaceConfig) -> Result<bool> {
     release_pid_slot(&slot);
     joined.map_err(|_| anyhow!("synchronous project mine thread panicked"))??;
     Ok(true)
+}
+
+fn write_lock_held(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::write_routing::WriteLockHeld>()
+            .is_some()
+    })
+}
+
+fn write_checkpoint_diary_with_retry(
+    config: &MempalaceConfig,
+    payload: &DiaryCheckpointPayload,
+) -> Result<crate::diary::PalaceDiaryWrite> {
+    const RETRY_DELAYS_SECS: [u64; 5] = [1, 2, 4, 8, 16];
+    for delay in RETRY_DELAYS_SECS {
+        match crate::diary::write_palace_diary(
+            config,
+            &payload.agent_name,
+            &payload.entry,
+            &payload.topic,
+            Some(&payload.wing),
+        ) {
+            Err(err) if write_lock_held(&err) => {
+                std::thread::sleep(Duration::from_secs(delay));
+            }
+            result => return result,
+        }
+    }
+    crate::diary::write_palace_diary(
+        config,
+        &payload.agent_name,
+        &payload.entry,
+        &payload.topic,
+        Some(&payload.wing),
+    )
 }
 
 fn compressed_entry(messages: &[String], session_id: &str) -> String {
@@ -1494,7 +1475,6 @@ async fn ingest_transcript(
         return Ok(());
     };
     let result = async {
-        let _lock = acquire_palace_lock(config)?;
         let storage = storage_for_mining(config)?;
         crate::convo_miner::mine_convos(
             path.to_str()
@@ -1531,7 +1511,6 @@ async fn auto_ingest_project(config: &MempalaceConfig) -> Result<()> {
 }
 
 async fn mine_project_target(dir: &str, config: &MempalaceConfig) -> Result<()> {
-    let _lock = acquire_palace_lock(config)?;
     let storage = storage_for_mining(config)?;
     crate::miner::mine_project(dir, &storage, config, crate::miner::MineOptions::default()).await
 }
@@ -1597,17 +1576,7 @@ pub async fn process_diary_checkpoint_file(
             tracing::info!("daemon diary checkpoint saved: job {job_id}");
         }
     } else {
-        let write_result = async {
-            let _lock = acquire_palace_lock(config)?;
-            crate::diary::write_palace_diary(
-                config,
-                &payload.agent_name,
-                &payload.entry,
-                &payload.topic,
-                Some(&payload.wing),
-            )
-        }
-        .await;
+        let write_result = write_checkpoint_diary_with_retry(config, &payload);
         if let Ok(write) = write_result {
             filed = true;
             tracing::info!("diary checkpoint saved: {}", write.entry_id);

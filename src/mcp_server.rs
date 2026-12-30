@@ -3575,7 +3575,24 @@ impl McpServer {
         let topic = args["topic"].as_str().unwrap_or("general");
         let wing = args["wing"].as_str();
 
-        let write = diary::write_palace_diary(&self.config, &agent, content, topic, wing)?;
+        let write = match diary::write_palace_diary(&self.config, &agent, content, topic, wing) {
+            Ok(write) => write,
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<crate::write_routing::WriteLockHeld>()
+                        .is_some()
+                }) =>
+            {
+                return Ok(json!({
+                    "status": "error",
+                    "success": false,
+                    "error": err.to_string(),
+                    "error_class": crate::write_routing::LOCK_REFUSAL_ERROR_CLASS,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
         Ok(json!({
             "status": "success",
             "success": true,
