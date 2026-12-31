@@ -583,7 +583,7 @@ async fn drawers_data(state: &ServeState, input: &Value) -> Result<Value> {
     let limit = usize_arg(input, "limit", 30, 1, 100);
     let offset = usize_arg(input, "offset", 0, 0, usize::MAX);
     let sort = text_arg(input, &["sort"]).unwrap_or_else(|| "recent".to_string());
-    let sort = if sort == "storage" {
+    let sort = if sort.eq_ignore_ascii_case("storage") {
         "storage"
     } else {
         "recent"
@@ -762,7 +762,10 @@ async fn kg_data(state: &ServeState, input: &Value) -> Result<Value> {
     let stats = normalize_kg_stats(state.full_mcp.mempalace_kg_stats().await?);
     let timeline = state.full_mcp.mempalace_kg_timeline(&timeline_args).await?;
     let query_result = if let Some(entity) = entity {
-        let direction = text_arg(input, &["direction"]).unwrap_or_else(|| "both".to_string());
+        let mut direction = text_arg(input, &["direction"]).unwrap_or_else(|| "both".to_string());
+        if !matches!(direction.as_str(), "outgoing" | "incoming" | "both") {
+            direction = "both".to_string();
+        }
         let mut query_args = json!({"entity": entity, "direction": direction});
         if let Some(as_of) = text_arg(input, &["as_of"]) {
             query_args["as_of"] = json!(as_of);
