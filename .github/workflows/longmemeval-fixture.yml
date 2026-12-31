@@ -51,33 +51,67 @@ jobs:
       - name: Download embedding model
         run: cargo run --locked --bin download-model
 
-      - name: Run LongMemEval fixture twice and compare JSON
+      - name: Run archive validation and five-instance smoke determinism tests
         run: cargo test --locked --test longmemeval_fixture_test -- --nocapture
         env:
           MEMPALACE_LONGMEMEVAL_TWICE: 1
           MEMPALACE_LONGMEMEVAL_OUTPUT: target/longmemeval-fixture-results.json
 
-      - name: Validate deterministic JSON shape
+      - name: Build benchmark CLI
+        run: cargo build --locked --bin mempalace-rs
+
+      - name: Run upstream dev-50 real-dataset fixture with timing
+        run: |
+          /usr/bin/time -v \
+            ./target/debug/mempalace-rs benchmark longmemeval \
+              --path benchmarks/fixtures/longmemeval_s_dev50.json.gz \
+              --mode raw \
+              --output target/longmemeval-dev50-results.json \
+              > target/longmemeval-dev50.stdout \
+              2> target/longmemeval-dev50.time
+          cat target/longmemeval-dev50.time
+
+      - name: Validate deterministic JSON shapes
         run: |
           python3 - <<'PY'
           import json
           from pathlib import Path
-          path = Path('target/longmemeval-fixture-results.json')
-          data = json.loads(path.read_text(encoding='utf-8'))
-          required = {'benchmark', 'dataset', 'fixture_sha256', 'mode', 'question_count', 'recall_at_5', 'recall_at_10', 'ndcg_at_10', 'questions'}
-          missing = required - data.keys()
-          if missing:
-              raise SystemExit(f'missing keys: {sorted(missing)}')
-          if data['benchmark'] != 'longmemeval' or data['question_count'] != 5 or len(data['questions']) != 5:
-              raise SystemExit('unexpected fixture result shape')
-          if 'total_time_secs' in data or 'avg_ms_per_query' in data:
-              raise SystemExit('non-deterministic timing fields leaked into JSON')
-          print(json.dumps({k: data[k] for k in ['recall_at_5', 'recall_at_10', 'ndcg_at_10', 'question_count']}, sort_keys=True))
+
+          smoke = json.loads(Path('target/longmemeval-fixture-results.json').read_text(encoding='utf-8'))
+          dev50 = json.loads(Path('target/longmemeval-dev50-results.json').read_text(encoding='utf-8'))
+          required = {
+              'benchmark', 'dataset', 'fixture_sha256', 'mode', 'embedding_model', 'embedding_dimensions', 'question_count',
+              'fixture_question_count', 'upstream_question_count', 'evaluated_scale_ratio',
+              'metric_definition', 'recall_any_at_5', 'recall_any_at_10',
+              'recall_all_at_5', 'recall_all_at_10', 'ndcg_at_10',
+              'per_question_type', 'questions',
+          }
+          for name, data, expected_count in [('smoke', smoke, 5), ('dev50', dev50, 50)]:
+              missing = required - data.keys()
+              if missing:
+                  raise SystemExit(f'{name}: missing keys: {sorted(missing)}')
+              if data['benchmark'] != 'longmemeval' or data['question_count'] != expected_count or len(data['questions']) != expected_count:
+                  raise SystemExit(f'{name}: unexpected fixture result shape')
+              if 'total_time_secs' in data or 'avg_ms_per_query' in data:
+                  raise SystemExit(f'{name}: non-deterministic timing fields leaked into JSON')
+          if dev50['fixture_question_count'] != 50 or dev50['upstream_question_count'] != 500:
+              raise SystemExit('dev50 scale metadata is incorrect')
+          if abs(dev50['evaluated_scale_ratio'] - 0.10) > 1e-12:
+              raise SystemExit('dev50 scale ratio must be honestly reported as 0.10')
+          if dev50['fixture_sha256'] != '1a3fe073301d541ca23ef76f7cd6791f03e44c0d10247ffa055a0daffdcc9bba':
+              raise SystemExit('dev50 logical fixture hash mismatch')
+          if dev50['fixture_archive_sha256'] != '3fc303c1748b6a2770420bbbfe52c9be283a32c8b37819fbcac04992ed95560b':
+              raise SystemExit('dev50 archive hash mismatch')
+          print(json.dumps({k: dev50[k] for k in ['recall_any_at_5', 'recall_any_at_10', 'recall_all_at_5', 'recall_all_at_10', 'ndcg_at_10', 'question_count', 'evaluated_scale_ratio']}, sort_keys=True))
           PY
 
-      - name: Upload fixture result
+      - name: Upload fixture results and runtime evidence
         uses: actions/upload-artifact@v6
         with:
           name: longmemeval-fixture-results
-          path: target/longmemeval-fixture-results.json
+          path: |
+            target/longmemeval-fixture-results.json
+            target/longmemeval-dev50-results.json
+            target/longmemeval-dev50.time
+            target/longmemeval-dev50.stdout
           retention-days: 14
