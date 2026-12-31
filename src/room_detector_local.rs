@@ -2,7 +2,8 @@
 //!
 //! Two ways to define rooms:
 //!   1. Auto-detect from folder structure (zero config).
-//!   2. Define manually in `mempalace.yaml` or `mempalace.json`.
+//!   2. Define manually in a project config file (`mempalace.yaml`, its upstream
+//!      aliases, or Rust's legacy `mempalace.json`).
 //!
 //! No internet. No API key. Your files stay on your machine.
 
@@ -54,7 +55,7 @@ impl RoomSuggestion {
     }
 }
 
-/// Explicit room configuration loaded from `mempalace.yaml` / `mempalace.json`.
+/// Explicit room configuration loaded from a project config file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomConfig {
     /// Optional wing name for the project.
@@ -165,18 +166,19 @@ fn is_valid_room_name(name: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Load explicit room configuration from `mempalace.yaml`, `mempalace.yml`, or `mempalace.json`.
+/// Load explicit room configuration from the upstream project-config aliases,
+/// with the Rust legacy `mempalace.json` form accepted after them.
 ///
 /// Returns `Ok(None)` if no config file is present.
 pub fn load_room_config(project_dir: &Path) -> Result<Option<RoomConfig>> {
-    let candidates = [
-        project_dir.join("mempalace.yaml"),
-        project_dir.join("mempalace.yml"),
-        project_dir.join("mempalace.json"),
-    ];
+    let candidates = crate::project_config::PROJECT_CONFIG_FILENAMES
+        .iter()
+        .map(|name| project_dir.join(name))
+        .chain(std::iter::once(project_dir.join("mempalace.json")));
 
-    for path in &candidates {
-        if !path.exists() {
+    for path in candidates {
+        let path = path.as_path();
+        if !path.is_file() {
             continue;
         }
         let content = fs::read_to_string(path)
@@ -233,7 +235,7 @@ pub fn detect_rooms_from_paths(paths: &[PathBuf]) -> Result<Vec<RoomSuggestion>>
 
 /// Detect rooms from a project directory.
 ///
-/// If a `mempalace.yaml` / `mempalace.json` config exists, the configured rooms
+/// If a project config exists, the configured rooms
 /// are returned. Otherwise, the folder structure is scanned and then filename
 /// patterns are used as a fallback.
 ///

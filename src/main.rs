@@ -53,17 +53,6 @@ fn normalize_wing_name(name: &str) -> String {
         .to_string()
 }
 
-fn fallback_project_wing(dir: &str) -> String {
-    let path = Path::new(dir);
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(normalize_wing_name)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "general".to_string())
-}
-
 #[derive(Parser)]
 #[command(
     name = "mempalace",
@@ -3012,16 +3001,8 @@ async fn run_app(cli: Cli) -> Result<()> {
                     .await?;
                 }
                 "project" | "projects" => {
-                    let configured_wing = wing
-                        .or_else(|| {
-                            room_detector_local::load_room_config(Path::new(&dir))
-                                .ok()
-                                .flatten()
-                                .and_then(|room_config| room_config.wing)
-                        })
-                        .or_else(|| Some(fallback_project_wing(&dir)));
                     let options = mempalace_rs::miner::ProjectMineOptions {
-                        wing_override: configured_wing,
+                        wing_override: wing,
                         no_gitignore,
                         include_ignored,
                         agent,
@@ -3873,6 +3854,5 @@ mod tests {
         assert_eq!(normalize_wing_name("o'brien"), "o'brien");
         assert_eq!(normalize_wing_name("C++ Tool"), "c__tool");
         assert_eq!(normalize_wing_name("+project"), "project");
-        assert_eq!(fallback_project_wing("/"), "general");
     }
 }

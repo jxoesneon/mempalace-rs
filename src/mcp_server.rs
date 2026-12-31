@@ -1222,14 +1222,13 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                 "properties": {
                     "source": { "type": "string", "description": "Directory to mine, or one conversation file with mode='convos'." },
                     "mode": { "type": "string", "enum": ["projects", "convos", "extract"], "description": "Ingest mode: projects (code/docs, default), convos (chat transcripts), extract (office docs)." },
-                    "wing": { "type": "string", "description": "Target wing (default: source directory name; a conversation file already filed in another wing stays there)." },
+                    "wing": { "type": "string", "description": "Target wing (default: source directory name)." },
                     "agent": { "type": "string", "description": "Recorded on every drawer (default: mempalace)." },
                     "limit": { "type": "integer", "description": "Max files to process (0 = all). Default: 0." },
                     "dry_run": { "type": "boolean", "description": "Report what would be filed without writing. Default: false." },
                     "extract": { "type": "string", "enum": ["exchange", "general"], "description": "Convos extraction strategy: exchange (default) or general. Ignored by other modes." },
-                    "include_ignored": { "type": "array", "x-mempalace-strict": true, "items": { "type": "string" }, "description": "Project-relative paths to scan even if ignored, matching CLI --include-ignored. Projects mode only; default: []." },
-                    "include_subagents": { "type": "boolean", "x-mempalace-strict": true, "description": "Also mine Claude Code subagent transcripts (subagents/ dirs), matching CLI --include-subagents. Convos mode only; ignored by other modes. Default: false." },
-                    "keep_wing": { "type": "boolean", "x-mempalace-strict": true, "description": "Use wing only for conversation files not filed yet, matching CLI --keep-wing; files already in another wing are updated there. Convos mode only. Default: false." }
+                    "include_ignored": { "type": "boolean", "x-mempalace-strict": true, "description": "Scan ignored files too. Projects mode only; default: false. Rust currently supports the boolean form, not upstream's project-relative path list." },
+                    "include_subagents": { "type": "boolean", "x-mempalace-strict": true, "description": "Also mine Claude Code subagent transcripts (subagents/ dirs), matching CLI --include-subagents. Convos mode only; ignored by other modes. Default: false." }
                 },
                 "required": ["source"]
             }
@@ -2902,20 +2901,21 @@ impl McpServer {
                 json!({"success": false, "error": format!("invalid mode '{mode}'; expected one of: projects, convos, extract")}),
             );
         }
-        let include_ignored = args
-            .get("include_ignored")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if include_ignored
-            .iter()
-            .any(|v| v.as_str().map(str::trim).unwrap_or_default().is_empty())
-        {
-            return Ok(
-                json!({"success": false, "error": "include_ignored must be an array of non-empty project-relative path strings", "error_class": "ValueError"}),
-            );
-        }
-        if !include_ignored.is_empty() && mode != "projects" {
+        let include_ignored_projects = match args.get("include_ignored") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(Value::Array(_)) => {
+                return Ok(
+                    json!({"success": false, "error": "include_ignored must be a boolean; upstream's project-relative path list is not implemented by the Rust miner", "error_class": "ValueError"}),
+                );
+            }
+            _ => {
+                return Ok(
+                    json!({"success": false, "error": "include_ignored must be a boolean", "error_class": "ValueError"}),
+                );
+            }
+        };
+        if include_ignored_projects && mode != "projects" {
             return Ok(
                 json!({"success": false, "error": "include_ignored is supported only in projects mode", "error_class": "ValueError"}),
             );
@@ -2939,7 +2939,6 @@ impl McpServer {
         let mode_owned = mode.to_string();
         let extract_general = args["extract"].as_str().unwrap_or("exchange") == "general";
         let include_subagents = args["include_subagents"].as_bool().unwrap_or(false);
-        let include_ignored_projects = !include_ignored.is_empty();
         let config = self.config.clone();
 
         // The miners take `&Storage`, and `Storage` is not `Sync`, so their
@@ -4214,6 +4213,41 @@ fn salvage_request_id(prefix: &[u8]) -> Option<RequestId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mine_schema_advertises_only_implemented_include_ignored_form() {
+        let mine = McpServer::tools()
+            .iter()
+            .find(|tool| tool.name == "mempalace_mine")
+            .expect("mempalace_mine tool");
+        let tool_json = serde_json::to_value(mine).unwrap();
+        let properties = tool_json["inputSchema"]["properties"].as_object().unwrap();
+        assert!(
+            !properties.contains_key("keep_wing"),
+            "keep_wing is not implemented by the Rust convo miner"
+        );
+        assert_eq!(properties["include_ignored"]["type"], "boolean");
+    }
+
+    #[tokio::test]
+    async fn mine_rejects_upstream_include_ignored_list_it_does_not_implement() {
+        let (config, temp_dir) = setup_test();
+        let source = temp_dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let server = McpServer::new_test(config);
+        let result = server
+            .mempalace_mine(&json!({
+                "source": source.to_string_lossy(),
+                "include_ignored": ["secret/"]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result["success"], false);
+        assert!(result["error"]
+            .as_str()
+            .unwrap()
+            .contains("must be a boolean"));
+    }
 
     fn setup_test() -> (MempalaceConfig, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();

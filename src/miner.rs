@@ -4,7 +4,7 @@ use crate::storage::Storage;
 use crate::vector_storage::VectorStorage;
 use anyhow::{anyhow, Result};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -232,8 +232,121 @@ pub fn detect_hall(content: &str, config: &MempalaceConfig) -> String {
     "general".to_string()
 }
 
+fn room_tokens(value: &str) -> HashSet<String> {
+    value
+        .to_lowercase()
+        .split(['-', '_', '.', '/'])
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn room_name_matches(a: &str, b: &str) -> bool {
+    let a = a.to_lowercase();
+    let b = b.to_lowercase();
+    a == b || room_tokens(&a).contains(&b) || room_tokens(&b).contains(&a)
+}
+
+/// Route a file through the rooms declared by miner-owned project YAML.
+///
+/// This mirrors upstream's priority order: folder path match, filename match,
+/// content keyword scoring, then the `general` fallback.
+pub fn detect_room_with_rooms(
+    filepath: &Path,
+    content: &str,
+    rooms: &[crate::project_config::ProjectRoomConfig],
+    project_path: &Path,
+) -> String {
+    let relative = filepath
+        .strip_prefix(project_path)
+        .unwrap_or(filepath)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    let filename = filepath
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let path_parts: Vec<&str> = relative.split('/').collect();
+    if path_parts.len() > 1 {
+        for part in &path_parts[..path_parts.len() - 1] {
+            for room in rooms {
+                let mut candidates =
+                    vec![room.match_name.clone().unwrap_or_else(|| room.name.clone())];
+                candidates.extend(room.keywords.iter().cloned());
+                if candidates
+                    .iter()
+                    .any(|candidate| room_name_matches(part, candidate))
+                {
+                    return room.name.clone();
+                }
+            }
+        }
+    }
+
+    for room in rooms {
+        let match_name = room.match_name.as_deref().unwrap_or(&room.name);
+        if room_name_matches(&filename, match_name) {
+            return room.name.clone();
+        }
+    }
+
+    let content_lower = content
+        .chars()
+        .take(2000)
+        .collect::<String>()
+        .to_lowercase();
+    let mut best_room: Option<(&str, usize)> = None;
+    for room in rooms {
+        let match_name = room.match_name.as_deref().unwrap_or(&room.name);
+        let mut score = content_lower.matches(&match_name.to_lowercase()).count();
+        for keyword in &room.keywords {
+            score += content_lower.matches(&keyword.to_lowercase()).count();
+        }
+        if score > 0
+            && best_room
+                .map(|(_, best_score)| score > best_score)
+                .unwrap_or(true)
+        {
+            best_room = Some((room.name.as_str(), score));
+        }
+    }
+    if let Some((room, _)) = best_room {
+        return room.to_string();
+    }
+
+    "general".to_string()
+}
+
 pub fn get_mineable_files(project_path: &Path, no_gitignore: bool) -> Vec<std::path::PathBuf> {
     get_mineable_files_with_options(project_path, no_gitignore, false, false)
+}
+
+fn build_project_exclude_matcher(
+    project_path: &Path,
+    exclude_patterns: &[String],
+) -> Option<ignore::gitignore::Gitignore> {
+    if exclude_patterns.is_empty() {
+        return None;
+    }
+
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(project_path);
+    let mut has_valid_pattern = false;
+    for pattern in exclude_patterns {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        if builder.add_line(None, pattern).is_ok() {
+            has_valid_pattern = true;
+        }
+    }
+    if !has_valid_pattern {
+        return None;
+    }
+    builder.build().ok()
 }
 
 /// Discover mineable project files with explicit controls for `.gitignore`,
@@ -246,6 +359,22 @@ pub fn get_mineable_files_with_options(
     no_gitignore: bool,
     include_ignored: bool,
     include_office_formats: bool,
+) -> Vec<std::path::PathBuf> {
+    get_mineable_files_scan(
+        project_path,
+        no_gitignore,
+        include_ignored,
+        include_office_formats,
+        &[],
+    )
+}
+
+fn get_mineable_files_scan(
+    project_path: &Path,
+    no_gitignore: bool,
+    include_ignored: bool,
+    include_office_formats: bool,
+    exclude_patterns: &[String],
 ) -> Vec<std::path::PathBuf> {
     use ignore::WalkBuilder;
     let mut files = Vec::new();
@@ -272,6 +401,17 @@ pub fn get_mineable_files_with_options(
     }
     if include_ignored {
         builder.hidden(false);
+    }
+    if let Some(matcher) = build_project_exclude_matcher(&canonical_root, exclude_patterns) {
+        builder.filter_entry(move |entry| {
+            let is_dir = entry
+                .file_type()
+                .map(|file_type| file_type.is_dir())
+                .unwrap_or_else(|| entry.path().is_dir());
+            !matcher
+                .matched_path_or_any_parents(entry.path(), is_dir)
+                .is_ignore()
+        });
     }
 
     for entry in builder.build().flatten() {
@@ -314,7 +454,10 @@ pub fn get_mineable_files_with_options(
             let is_office = include_office_formats && office_exts.contains(&ext_with_dot.as_str());
             if is_readable || is_office {
                 let filename = path.file_name().unwrap_or_default().to_string_lossy();
-                if filename != "mempalace.yaml"
+                let is_mempalace_project_file = crate::project_config::MEMPALACE_PROJECT_FILES
+                    .iter()
+                    .any(|name| filename == *name);
+                if !is_mempalace_project_file
                     && filename != "mempalace.json"
                     && filename != "package-lock.json"
                 {
@@ -414,6 +557,29 @@ pub fn process_project_file_with_options(
     project_path: &Path,
     options: &ProjectMineOptions,
 ) -> Option<ProjectFileResult> {
+    process_project_file_inner(
+        content,
+        wing_name,
+        source_file,
+        path,
+        config,
+        project_path,
+        options,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_project_file_inner(
+    content: &str,
+    wing_name: &str,
+    source_file: &str,
+    path: &Path,
+    config: &MempalaceConfig,
+    project_path: &Path,
+    options: &ProjectMineOptions,
+    project_rooms: Option<&[crate::project_config::ProjectRoomConfig]>,
+) -> Option<ProjectFileResult> {
     let (default_size, default_overlap) = config.validate_chunk_config();
     let chunk_size = options.chunk_size.unwrap_or(default_size);
     let chunk_overlap = options.chunk_overlap.unwrap_or(default_overlap);
@@ -437,7 +603,9 @@ pub fn process_project_file_with_options(
     }
 
     let chunks: Vec<String> = chunk_metas.iter().map(|c| c.content.clone()).collect();
-    let room = detect_room(path, content, config, project_path);
+    let room = project_rooms
+        .map(|rooms| detect_room_with_rooms(path, content, rooms, project_path))
+        .unwrap_or_else(|| detect_room(path, content, config, project_path));
     let (ids, documents, mut metadatas) = prepare_documents(chunks, wing_name, &room, source_file);
 
     for (meta, cm) in metadatas.iter_mut().zip(chunk_metas.iter()) {
@@ -651,17 +819,20 @@ pub async fn mine_project_with_options(
         None
     };
 
-    let files = get_mineable_files_with_options(
+    let project_resolution = crate::project_config::resolve_project_config(&project_path)?;
+    let project_rooms = project_resolution.rooms_or_default();
+    let files = get_mineable_files_scan(
         &project_path,
         options.no_gitignore,
         options.include_ignored,
         options.extract_office_formats,
+        &project_resolution.project.exclude_patterns,
     );
 
     let wing_name = options
         .wing_override
         .clone()
-        .unwrap_or_else(|| "general".to_string());
+        .unwrap_or_else(|| project_resolution.effective_wing());
 
     let mut report = ProjectMineReport {
         wing: wing_name.clone(),
@@ -787,7 +958,7 @@ pub async fn mine_project_with_options(
                 }
             }
 
-            if let Some((room, _ids, documents, metadatas)) = process_project_file_with_options(
+            if let Some((room, _ids, documents, metadatas)) = process_project_file_inner(
                 &content,
                 &wing_name,
                 &source_file,
@@ -795,6 +966,7 @@ pub async fn mine_project_with_options(
                 config,
                 &project_path,
                 &options,
+                Some(&project_rooms),
             ) {
                 let was_truncated = metadatas
                     .first()
