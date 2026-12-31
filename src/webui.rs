@@ -151,12 +151,17 @@ async fn create_session(
 fn envelope(start: Instant, result: Result<Value>) -> Response {
     let elapsed_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 10.0).round() / 10.0;
     match result {
-        Ok(data) => Json(json!({
-            "ok": true,
-            "data": data,
-            "elapsed_ms": elapsed_ms,
-        }))
-        .into_response(),
+        Ok(mut data) => {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("_bridge_ms".to_string(), json!(elapsed_ms));
+            }
+            Json(json!({
+                "ok": true,
+                "data": data,
+                "elapsed_ms": elapsed_ms,
+            }))
+            .into_response()
+        }
         Err(err) => Json(json!({
             "ok": false,
             "error": err.to_string(),
@@ -210,6 +215,18 @@ fn text_arg(payload: &Value, keys: &[&str]) -> Option<String> {
             }
         })
     })
+}
+
+fn bool_arg(payload: &Value, key: &str, default: bool) -> bool {
+    match payload.get(key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0) != 0.0,
+        Some(Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => default,
+    }
 }
 
 fn usize_arg(payload: &Value, key: &str, default: usize, min: usize, max: usize) -> usize {
@@ -402,7 +419,7 @@ async fn search_data(state: &ServeState, input: &Value) -> Result<Value> {
     if query.is_empty() {
         return Ok(json!({"error": "Query is required", "results": []}));
     }
-    let limit = usize_arg(input, "limit", 20, 1, 50);
+    let limit = usize_arg(input, "limit", 25, 1, 50);
     let mut strategy =
         text_arg(input, &["candidate_strategy", "strategy"]).unwrap_or_else(|| "union".to_string());
     if !matches!(strategy.as_str(), "lexical" | "vector" | "union") {
@@ -770,7 +787,7 @@ async fn events_data(state: &ServeState, input: &Value) -> Result<Value> {
     let limit = usize_arg(input, "limit", 50, 1, 200);
     let mut args = json!({
         "limit": limit,
-        "preview": input.get("preview").and_then(Value::as_bool).unwrap_or(false),
+        "preview": bool_arg(input, "preview", false),
     });
     for key in [
         "stream",
