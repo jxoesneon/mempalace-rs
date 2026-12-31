@@ -1623,7 +1623,7 @@ impl McpServer {
         Ok(json!({ "taxonomy": taxonomy, "capped": capped }))
     }
 
-    pub async fn mempalace_search(&self, args: &Value) -> Result<Value> {
+    async fn mempalace_search_impl(&self, args: &Value, read_only: bool) -> Result<Value> {
         let query = args["query"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing query"))?;
@@ -1659,36 +1659,63 @@ impl McpServer {
             .get("include_media")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if read_only && include_media {
+            return Err(anyhow!(
+                "include_media is unavailable in read-only explorer search"
+            ));
+        }
         let mut retrieval_options = options;
         if include_media {
             retrieval_options.strategy = SearchStrategy::Vector;
         }
-        let mut results = self
-            .searcher
-            .search_memories_with_options(
-                query,
-                wing.clone(),
-                room.clone(),
-                limit,
-                retrieval_options,
-            )
-            .await?;
+        let mut results = if read_only {
+            self.searcher
+                .search_memories_with_options_readonly(
+                    query,
+                    wing.clone(),
+                    room.clone(),
+                    limit,
+                    retrieval_options,
+                )
+                .await?
+        } else {
+            self.searcher
+                .search_memories_with_options(
+                    query,
+                    wing.clone(),
+                    room.clone(),
+                    limit,
+                    retrieval_options,
+                )
+                .await?
+        };
 
         if let Some(cutoff) = max_distance {
             let mut filtered_count = 0usize;
             if cutoff > 0.0 && strategy == SearchStrategy::Vector {
                 let mut unfiltered_options = comparison_options.clone();
                 unfiltered_options.max_distance = None;
-                let unfiltered = self
-                    .searcher
-                    .search_memories_with_options(
-                        query,
-                        wing.clone(),
-                        room.clone(),
-                        limit,
-                        unfiltered_options,
-                    )
-                    .await?;
+                let unfiltered = if read_only {
+                    self.searcher
+                        .search_memories_with_options_readonly(
+                            query,
+                            wing.clone(),
+                            room.clone(),
+                            limit,
+                            unfiltered_options,
+                        )
+                        .await?
+                } else {
+                    self.searcher
+                        .search_memories_with_options(
+                            query,
+                            wing.clone(),
+                            room.clone(),
+                            limit,
+                            unfiltered_options,
+                        )
+                        .await?
+                };
                 let before_len = unfiltered["results"].as_array().map_or(0, Vec::len);
                 let after_len = results["results"].as_array().map_or(0, Vec::len);
                 filtered_count = before_len.saturating_sub(after_len);
@@ -1722,6 +1749,14 @@ impl McpServer {
         }
 
         Ok(results)
+    }
+
+    pub async fn mempalace_search(&self, args: &Value) -> Result<Value> {
+        self.mempalace_search_impl(args, false).await
+    }
+
+    pub async fn mempalace_search_readonly(&self, args: &Value) -> Result<Value> {
+        self.mempalace_search_impl(args, true).await
     }
 
     pub async fn mempalace_check_duplicate(&self, args: &Value) -> Result<Value> {

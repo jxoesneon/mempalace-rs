@@ -633,3 +633,93 @@ async fn webui_readonly_overview_and_diary_do_not_mutate_storage() {
 
     handle.shutdown().await;
 }
+
+fn fts_row_count(config: &MempalaceConfig) -> i64 {
+    let conn =
+        Connection::open_with_flags(config.vectors_db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open vectors db read-only");
+    conn.query_row("SELECT COUNT(*) FROM memories_fts", [], |row| row.get(0))
+        .expect("count memories_fts")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_readonly_lexical_search_does_not_repair_fts_drift() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(&tempdir);
+    seed_drawer(&config, "zephyr read-only drift needle");
+    let conn = Connection::open(config.vectors_db_path()).expect("open vectors db");
+    conn.execute("DELETE FROM memories_fts", [])
+        .expect("wipe memories_fts");
+    drop(conn);
+    assert_eq!(fts_row_count(&config), 0);
+
+    let handle = start_test_server(config.clone(), true).await;
+    let base = format!("http://{}", handle.addr);
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/search"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({"query":"zephyr","strategy":"lexical","limit":5}))
+        .send()
+        .await
+        .expect("read-only lexical search response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value = response
+        .json()
+        .await
+        .expect("read-only lexical search json");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(
+        fts_row_count(&config),
+        0,
+        "read-only lexical search repaired memories_fts drift"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_readonly_vector_search_does_not_create_or_label_schema() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(&tempdir);
+    std::fs::create_dir_all(config.palace_dir()).expect("create palace dir");
+    let conn = Connection::open(config.vectors_db_path()).expect("open vectors db");
+    conn.execute_batch(
+        "CREATE TABLE memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text_content TEXT NOT NULL,
+            wing TEXT NOT NULL,
+            room TEXT NOT NULL
+        );",
+    )
+    .expect("create minimal legacy memories table");
+    drop(conn);
+
+    let handle = start_test_server(config.clone(), true).await;
+    let base = format!("http://{}", handle.addr);
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/api/search"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({"query":"zephyr","strategy":"vector","limit":5}))
+        .send()
+        .await
+        .expect("read-only vector search response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value = response.json().await.expect("read-only vector search json");
+    assert_eq!(payload["ok"], true);
+    assert!(
+        !sqlite_table_exists(&config, "palace_meta"),
+        "read-only vector search created palace_meta"
+    );
+    assert!(
+        !sqlite_table_exists(&config, "memories_fts"),
+        "read-only vector search created memories_fts"
+    );
+    assert!(
+        !sqlite_table_exists(&config, "vector_backend_rows"),
+        "read-only vector search created sqlite_exact vector schema"
+    );
+
+    handle.shutdown().await;
+}

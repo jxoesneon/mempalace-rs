@@ -1066,7 +1066,7 @@ async fn search_data(state: &ServeState, input: &Value) -> Result<Value> {
     if let Some(room) = text_arg(input, &["room"]) {
         args["room"] = json!(room);
     }
-    let mut result = state.full_mcp.mempalace_search(&args).await?;
+    let mut result = state.full_mcp.mempalace_search_readonly(&args).await?;
     if let Some(obj) = result.as_object_mut() {
         obj.insert("hub_connected".to_string(), json!(true));
         obj.insert("vector_warm".to_string(), json!(true));
