@@ -9,7 +9,7 @@ use rmcp::service::{RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::Transport;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -373,7 +373,7 @@ impl McpServer {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(&path)?;
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         if !has_memories_table(&conn) {
             return Ok(None);
         }
@@ -3691,6 +3691,14 @@ impl McpServer {
     }
 
     pub async fn mempalace_diary_read(&self, args: &Value) -> Result<Value> {
+        self.diary_read_impl(args, true).await
+    }
+
+    pub async fn mempalace_diary_read_without_migration(&self, args: &Value) -> Result<Value> {
+        self.diary_read_impl(args, false).await
+    }
+
+    async fn diary_read_impl(&self, args: &Value, migrate_legacy: bool) -> Result<Value> {
         let agent_input = extract_alias_str(args, &["agent_name", "agent"])
             .ok_or_else(|| anyhow!("Missing agent_name (or legacy agent)"))?;
         let last_n = args["last_n"].as_u64().unwrap_or(10).min(100) as usize;
@@ -3700,7 +3708,11 @@ impl McpServer {
         // enforces, or a caller who never learns the tagged form gets an empty
         // result for entries that do exist.
         let agent = tag_via_mcp(agent_input);
-        let entries = diary::read_palace_diary(&self.config, &agent, last_n, wing)?;
+        let entries = if migrate_legacy {
+            diary::read_palace_diary(&self.config, &agent, last_n, wing)?
+        } else {
+            diary::read_palace_diary_without_migration(&self.config, &agent, last_n, wing)?
+        };
         Ok(json!({
             "agent": agent,
             "entries": entries,

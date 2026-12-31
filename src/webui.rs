@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
+use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rusqlite::{params_from_iter, Connection, OpenFlags};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::serve::{
@@ -22,6 +23,7 @@ const LOGO_SVG: &str = include_str!("../assets/webui/logo.svg");
 const UI_COOKIE: &str = "mempalace_ui_token";
 const UI_LOGIN_MAX_BODY_BYTES: usize = 4 * 1024;
 const UI_API_MAX_BODY_BYTES: usize = 256 * 1024;
+const UI_MAX_EXPLORER_OFFSET: u64 = 1_000_000_000;
 
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MemPalace Explorer Login</title>
@@ -329,6 +331,9 @@ impl<'a> StrictJsonParser<'a> {
                 return Err(anyhow!("json object keys must be strings"));
             }
             let key = self.parse_string()?;
+            if object.contains_key(&key) {
+                return Err(anyhow!("duplicate json object key"));
+            }
             self.consume_ws();
             self.expect(b':')?;
             let value = self.parse_scalar()?;
@@ -356,6 +361,9 @@ impl<'a> StrictJsonParser<'a> {
         if self.pos != self.input.len() {
             return Err(anyhow!("trailing data after json value"));
         }
+        if !value.is_object() {
+            return Err(anyhow!("json root must be an object"));
+        }
         Ok(value)
     }
 }
@@ -367,14 +375,48 @@ fn bounded_json_value(body: &str, max_bytes: usize) -> Result<Value> {
     StrictJsonParser::new(body).parse_root()
 }
 
+fn json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mime| {
+            mime.eq_ignore_ascii_case("application/json")
+                || (mime.to_ascii_lowercase().starts_with("application/")
+                    && mime.to_ascii_lowercase().ends_with("+json"))
+        })
+}
+
+fn unsupported_media_type() -> Response {
+    (
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Json(json!({"ok": false, "error": "expected application/json request body"})),
+    )
+        .into_response()
+}
+
+async fn read_limited_body(body: Body, max_bytes: usize) -> Result<String> {
+    let bytes = axum::body::to_bytes(body, max_bytes).await.map_err(|err| {
+        anyhow!("json body exceeds {max_bytes} bytes or could not be read: {err}")
+    })?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| anyhow!("json body must be utf-8"))
+}
+
 async fn create_session(
     State(state): State<Arc<ServeState>>,
     headers: HeaderMap,
-    body: String,
+    body: Body,
 ) -> Response {
     if request_rejected(&state, &headers) {
         return forbidden();
     }
+    if !json_content_type(&headers) {
+        return unsupported_media_type();
+    }
+    let Ok(body) = read_limited_body(body, UI_LOGIN_MAX_BODY_BYTES).await else {
+        return unauthorized();
+    };
     let Ok(payload) = bounded_json_value(&body, UI_LOGIN_MAX_BODY_BYTES) else {
         return unauthorized();
     };
@@ -493,6 +535,23 @@ fn usize_arg(payload: &Value, key: &str, default: usize, min: usize, max: usize)
     value.clamp(min, max)
 }
 
+fn explorer_offset_arg(payload: &Value) -> Result<usize> {
+    let raw = payload
+        .get("offset")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|raw| raw.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+    if raw > UI_MAX_EXPLORER_OFFSET {
+        return Err(anyhow!(
+            "offset exceeds maximum supported value of {UI_MAX_EXPLORER_OFFSET}"
+        ));
+    }
+    usize::try_from(raw).map_err(|_| anyhow!("offset is too large for this platform"))
+}
+
 fn value_as_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => s.clone(),
@@ -601,6 +660,223 @@ fn derive_graph_stats(taxonomy: &Value, explicit_count: usize) -> Value {
     })
 }
 
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn open_vectors_readonly(state: &ServeState) -> Result<Option<Connection>> {
+    let path = state.full_mcp.config().vectors_db_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?))
+}
+
+fn normalized_wing_lookup(value: &str) -> String {
+    let normalized = crate::tunnels::normalize_wing_name(value);
+    if normalized.is_empty() {
+        value.trim().to_string()
+    } else {
+        normalized
+    }
+}
+
+fn explicit_tunnels_readonly(state: &ServeState, wing: Option<&str>) -> Result<Vec<Value>> {
+    let Some(conn) = open_vectors_readonly(state)? else {
+        return Ok(Vec::new());
+    };
+    if !table_exists(&conn, "tunnels") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, source_wing, source_room, source_drawer_id, target_wing, target_room, target_drawer_id, label, kind, created_at, updated_at, strength, stability, last_activated, access_count FROM tunnels ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, f64>(11)?,
+            row.get::<_, f64>(12)?,
+            row.get::<_, Option<String>>(13)?,
+            row.get::<_, i64>(14)?,
+        ))
+    })?;
+    let wanted = wing.map(normalized_wing_lookup);
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id,
+            source_wing,
+            source_room,
+            source_drawer_id,
+            target_wing,
+            target_room,
+            target_drawer_id,
+            label,
+            kind,
+            created_at,
+            updated_at,
+            strength,
+            stability,
+            last_activated,
+            access_count,
+        ) = row?;
+        if let Some(ref wanted) = wanted {
+            let source_matches = normalized_wing_lookup(&source_wing) == wanted.as_str();
+            let target_matches = normalized_wing_lookup(&target_wing) == wanted.as_str();
+            if !source_matches && !target_matches {
+                continue;
+            }
+        }
+        let mut source = json!({"wing": source_wing, "room": source_room});
+        if let Some(drawer_id) = source_drawer_id {
+            source["drawer_id"] = json!(drawer_id);
+        }
+        let mut target = json!({"wing": target_wing, "room": target_room});
+        if let Some(drawer_id) = target_drawer_id {
+            target["drawer_id"] = json!(drawer_id);
+        }
+        let last_activated = last_activated.unwrap_or_else(|| created_at.clone());
+        let mut item = json!({
+            "id": id,
+            "source": source,
+            "target": target,
+            "label": label,
+            "kind": kind,
+            "created_at": created_at,
+            "strength": strength,
+            "stability": stability,
+            "last_activated": last_activated,
+            "access_count": access_count,
+        });
+        if let Some(updated_at) = updated_at {
+            item["updated_at"] = json!(updated_at);
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct PassiveRoomAggregate {
+    wings: BTreeSet<String>,
+    halls: BTreeSet<String>,
+    dates: BTreeSet<String>,
+    count: u64,
+}
+
+fn passive_tunnels_readonly(state: &ServeState, wing_a: &str, wing_b: &str) -> Result<Vec<Value>> {
+    let Some(conn) = open_vectors_readonly(state)? else {
+        return Ok(Vec::new());
+    };
+    if !table_exists(&conn, "memories") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT wing, room, metadata_json, valid_from FROM memories")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut rooms = BTreeMap::<String, PassiveRoomAggregate>::new();
+    for row in rows {
+        let (wing, room, metadata_json, valid_from) = row?;
+        if wing.is_empty() || room.is_empty() {
+            continue;
+        }
+        let aggregate = rooms.entry(room).or_default();
+        aggregate.wings.insert(wing);
+        aggregate.count += 1;
+        let mut date = None;
+        if let Some(metadata_json) = metadata_json {
+            if let Ok(metadata) = serde_json::from_str::<Value>(&metadata_json) {
+                if let Some(hall) = metadata.get("hall").and_then(Value::as_str) {
+                    if !hall.is_empty() {
+                        aggregate.halls.insert(hall.to_string());
+                    }
+                }
+                date = metadata
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        metadata
+                            .get("filed_at")
+                            .and_then(Value::as_str)
+                            .and_then(|value| value.get(..10).map(str::to_string))
+                    });
+            }
+        }
+        let date = date.filter(|value| !value.is_empty()).or_else(|| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(valid_from, 0)
+                .map(|timestamp| timestamp.format("%Y-%m-%d").to_string())
+        });
+        if let Some(date) = date {
+            aggregate.dates.insert(date);
+        }
+    }
+    let wanted_a = normalized_wing_lookup(wing_a);
+    let wanted_b = normalized_wing_lookup(wing_b);
+    let mut tunnels = Vec::new();
+    for (room, aggregate) in rooms {
+        if aggregate.wings.len() < 2 {
+            continue;
+        }
+        let normalized_wings = aggregate
+            .wings
+            .iter()
+            .map(|wing| normalized_wing_lookup(wing))
+            .collect::<BTreeSet<_>>();
+        if !normalized_wings.contains(&wanted_a) || !normalized_wings.contains(&wanted_b) {
+            continue;
+        }
+        tunnels.push(json!({
+            "room": room,
+            "wings": aggregate.wings.into_iter().collect::<Vec<_>>(),
+            "halls": aggregate.halls.into_iter().collect::<Vec<_>>(),
+            "count": aggregate.count,
+            "recent": aggregate.dates.iter().next_back().cloned().unwrap_or_default(),
+        }));
+    }
+    tunnels.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_u64().unwrap_or(0))
+            .then(
+                a["room"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["room"].as_str().unwrap_or("")),
+            )
+    });
+    tunnels.truncate(50);
+    Ok(tunnels)
+}
+
 async fn overview_data(state: &ServeState, input: &Value) -> Result<Value> {
     let workspace_path = text_arg(input, &["workspace_path", "workspacePath"]).unwrap_or_default();
     let mut status = state.full_mcp.mempalace_status().await?;
@@ -610,19 +886,9 @@ async fn overview_data(state: &ServeState, input: &Value) -> Result<Value> {
         .full_mcp
         .mempalace_event_list(&json!({"limit": 15, "preview": true}))
         .await?;
-    let tunnels = state
-        .full_mcp
-        .mempalace_list_tunnels(&json!({}))
-        .await
-        .unwrap_or_else(|_| json!([]));
-    let explicit_count = if let Some(items) = tunnels.as_array() {
-        items.len()
-    } else {
-        tunnels
-            .get("tunnels")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len)
-    };
+    let explicit_count = explicit_tunnels_readonly(state, None)
+        .map(|tunnels| tunnels.len())
+        .unwrap_or(0);
     let graph_stats = derive_graph_stats(&taxonomy, explicit_count);
     let empty = serde_json::Map::new();
     let tax_map = taxonomy
@@ -833,7 +1099,7 @@ fn normalize_drawer(item: &Value) -> Value {
 
 async fn drawers_data(state: &ServeState, input: &Value) -> Result<Value> {
     let limit = usize_arg(input, "limit", 30, 1, 100);
-    let offset = usize_arg(input, "offset", 0, 0, usize::MAX);
+    let offset = explorer_offset_arg(input)?;
     let sort = text_arg(input, &["sort"]).unwrap_or_else(|| "recent".to_string());
     let sort = if sort.eq_ignore_ascii_case("storage") {
         "storage"
@@ -882,7 +1148,9 @@ async fn drawers_data(state: &ServeState, input: &Value) -> Result<Value> {
         "count": count,
         "offset": offset,
         "limit": limit,
-        "has_more": (offset as u64 + count as u64) < total,
+        "has_more": (offset as u64)
+            .checked_add(count as u64)
+            .is_some_and(|next| next < total),
         "hub_connected": true,
         "fast_path": true,
     }))
@@ -908,40 +1176,13 @@ async fn tunnels_data(state: &ServeState, input: &Value) -> Result<Value> {
             .await;
     }
     let limit = usize_arg(input, "limit", 60, 1, 200);
-    let wing = text_arg(input, &["wing"]);
-    let args = if let Some(wing) = wing {
-        json!({"wing": wing})
-    } else {
-        json!({})
-    };
-    let raw = state.full_mcp.mempalace_list_tunnels(&args).await?;
-    let mut tunnels = if let Some(items) = raw.as_array() {
-        items.clone()
-    } else {
-        raw.get("tunnels")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    if let (Some(wing_a), Some(wing_b)) =
+    let mut tunnels = if let (Some(wing_a), Some(wing_b)) =
         (text_arg(input, &["wing_a"]), text_arg(input, &["wing_b"]))
     {
-        tunnels.retain(|tunnel| {
-            let wings = [
-                tunnel
-                    .get("source")
-                    .and_then(|v| v.get("wing"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                tunnel
-                    .get("target")
-                    .and_then(|v| v.get("wing"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            ];
-            wings.contains(&wing_a.as_str()) && wings.contains(&wing_b.as_str())
-        });
-    }
+        passive_tunnels_readonly(state, &wing_a, &wing_b)?
+    } else {
+        explicit_tunnels_readonly(state, text_arg(input, &["wing"]).as_deref())?
+    };
     let total = tunnels.len();
     tunnels.truncate(limit);
     let count = tunnels.len();
@@ -1006,7 +1247,7 @@ fn kg_entities_sample(timeline: &Value) -> Vec<String> {
 async fn kg_data(state: &ServeState, input: &Value) -> Result<Value> {
     let entity = text_arg(input, &["entity"]);
     let limit = usize_arg(input, "limit", 80, 1, 200);
-    let offset = usize_arg(input, "offset", 0, 0, usize::MAX);
+    let offset = explorer_offset_arg(input)?;
     let mut timeline_args = json!({"limit": limit, "offset": offset});
     if let Some(entity) = entity.as_deref() {
         timeline_args["entity"] = json!(entity);
@@ -1132,7 +1373,10 @@ async fn diary_data(state: &ServeState, input: &Value) -> Result<Value> {
         if let Some(wing) = wing {
             read_args["wing"] = json!(wing);
         }
-        let read_res = state.full_mcp.mempalace_diary_read(&read_args).await?;
+        let read_res = state
+            .full_mcp
+            .mempalace_diary_read_without_migration(&read_args)
+            .await?;
         return Ok(json!({
             "mode": "agent",
             "agent": agent_name,
@@ -1189,14 +1433,20 @@ macro_rules! api_pair {
         async fn $post_name(
             State(state): State<Arc<ServeState>>,
             headers: HeaderMap,
-            body: String,
+            body: Body,
         ) -> Response {
             if let Some(response) = ui_guard(&state, &headers) {
                 return response;
             }
+            if !json_content_type(&headers) {
+                return unsupported_media_type();
+            }
             let start = Instant::now();
-            let payload = match bounded_json_value(&body, UI_API_MAX_BODY_BYTES) {
-                Ok(payload) => payload,
+            let payload = match read_limited_body(body, UI_API_MAX_BODY_BYTES).await {
+                Ok(body) => match bounded_json_value(&body, UI_API_MAX_BODY_BYTES) {
+                    Ok(payload) => payload,
+                    Err(err) => return envelope(start, Err(err)),
+                },
                 Err(err) => return envelope(start, Err(err)),
             };
             envelope(start, $data_fn(&state, &input_object(payload)).await)

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -601,12 +601,21 @@ pub fn read_palace_diary(
     wing: Option<&str>,
 ) -> Result<Vec<DiaryEntry>> {
     let _ = migrate_legacy_diary(config)?;
+    read_palace_diary_without_migration(config, agent, last_n, wing)
+}
+
+pub fn read_palace_diary_without_migration(
+    config: &crate::config::MempalaceConfig,
+    agent: &str,
+    last_n: usize,
+    wing: Option<&str>,
+) -> Result<Vec<DiaryEntry>> {
     let db_path = config.vectors_db_path();
     if !db_path.exists() {
         return Ok(Vec::new());
     }
     let wanted_agent = agent_key(agent);
-    let conn = Connection::open(db_path)?;
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut stmt = conn.prepare(
         "SELECT id, text_content, wing, source_file FROM memories
          WHERE room = 'diary' ORDER BY id ASC",

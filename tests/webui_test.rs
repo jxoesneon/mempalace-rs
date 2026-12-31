@@ -5,7 +5,7 @@ use mempalace_rs::mcp_server::McpServer;
 use mempalace_rs::serve::{start_serve_with_mcp, ServeConfig};
 use mempalace_rs::vector_storage::VectorStorage;
 use reqwest::StatusCode;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
 fn test_config(tempdir: &tempfile::TempDir) -> MempalaceConfig {
@@ -272,6 +272,325 @@ async fn webui_routes_are_disabled_without_ui_flag() {
         .await
         .expect("disabled api response");
     assert_eq!(api.status(), StatusCode::NOT_FOUND);
+
+    handle.shutdown().await;
+}
+
+fn seed_passive_bridge_room(config: &MempalaceConfig) {
+    std::fs::create_dir_all(config.palace_dir()).expect("create palace dir");
+    let conn = Connection::open(config.vectors_db_path()).expect("open vectors db");
+    VectorStorage::ensure_schema(&conn).expect("ensure vectors schema");
+    for (wing, hall, date) in [
+        ("alpha", "hall_alpha", "2024-01-02"),
+        ("beta", "hall_beta", "2024-01-03"),
+    ] {
+        let metadata = json!({
+            "wing": wing,
+            "room": "shared",
+            "hall": hall,
+            "date": date,
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO memories (text_content, wing, room, source_file, valid_from, importance_score, metadata_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                format!("{wing} shared passive bridge memory"),
+                wing,
+                "shared",
+                format!("{wing}/shared.md"),
+                1_700_000_000i64,
+                5.0f64,
+                metadata,
+            ],
+        )
+        .expect("insert passive bridge memory");
+    }
+}
+
+fn memory_count(config: &MempalaceConfig) -> i64 {
+    let conn =
+        Connection::open_with_flags(config.vectors_db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open vectors db read-only");
+    conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .expect("count memories")
+}
+
+fn sqlite_table_exists(config: &MempalaceConfig, table: &str) -> bool {
+    let conn =
+        Connection::open_with_flags(config.vectors_db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open vectors db read-only");
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .expect("probe sqlite schema")
+    .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_post_parser_rejects_attack_surface_and_oversized_bodies() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(&tempdir);
+    let handle = start_test_server(config, true).await;
+    let base = format!("http://{}", handle.addr);
+    let client = reqwest::Client::new();
+
+    let cases: &[(&str, &str)] = &[
+        ("[]", "object"),
+        ("true", "object"),
+        ("\"scalar\"", "object"),
+        ("{\"filter\":{\"nested\":true}}", "nested"),
+        ("{\"filter\":[\"nested\"]}", "nested"),
+        ("{\"a\":1,\"a\":2}", "duplicate"),
+        ("{\"a\":\"\\uD800\"}", "surrogate"),
+        ("{\"a\":1} trailing", "trailing"),
+        ("{\"a\":\"unterminated", "unterminated"),
+    ];
+    for (body, expected_error) in cases {
+        let response = client
+            .post(format!("{base}/api/drawers"))
+            .bearer_auth("webui-test-token")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(*body)
+            .send()
+            .await
+            .expect("attack response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = response.json().await.expect("attack json");
+        assert_eq!(payload["ok"], false, "body {body} was accepted");
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected_error),
+            "error for {body} did not mention {expected_error}: {payload}"
+        );
+    }
+
+    for content_type in ["text/plain", "application/x-www-form-urlencoded"] {
+        let response = client
+            .post(format!("{base}/api/drawers"))
+            .bearer_auth("webui-test-token")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body("{}")
+            .send()
+            .await
+            .expect("wrong content-type response");
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let missing_content_type = client
+        .post(format!("{base}/api/drawers"))
+        .bearer_auth("webui-test-token")
+        .body("{}")
+        .send()
+        .await
+        .expect("missing content-type response");
+    assert_eq!(
+        missing_content_type.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(300 * 1024));
+    let response = client
+        .post(format!("{base}/api/drawers"))
+        .bearer_auth("webui-test-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .expect("oversized response");
+    let payload: Value = response.json().await.expect("oversized json");
+    assert_eq!(payload["ok"], false);
+    assert!(payload["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("exceeds"));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_drawers_reject_huge_offsets_without_panicking() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(&tempdir);
+    seed_drawer(&config, "pagination sentinel");
+    let handle = start_test_server(config, true).await;
+    let base = format!("http://{}", handle.addr);
+    let client = reqwest::Client::new();
+
+    for offset in [u64::MAX, i64::MAX as u64] {
+        let response = client
+            .post(format!("{base}/api/drawers"))
+            .bearer_auth("webui-test-token")
+            .json(&json!({"offset": offset}))
+            .send()
+            .await
+            .expect("huge offset response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: Value = response.json().await.expect("huge offset json");
+        assert_eq!(payload["ok"], false, "offset {offset} was accepted");
+        assert!(payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("offset exceeds"));
+
+        let response = client
+            .post(format!("{base}/api/drawers"))
+            .bearer_auth("webui-test-token")
+            .json(&json!({"offset": offset.to_string()}))
+            .send()
+            .await
+            .expect("huge string offset response");
+        let payload: Value = response.json().await.expect("huge string offset json");
+        assert_eq!(payload["ok"], false, "string offset {offset} was accepted");
+
+        let response = client
+            .get(format!("{base}/api/drawers?offset={offset}"))
+            .bearer_auth("webui-test-token")
+            .send()
+            .await
+            .expect("huge GET offset response");
+        let payload: Value = response.json().await.expect("huge GET offset json");
+        assert_eq!(payload["ok"], false, "GET offset {offset} was accepted");
+    }
+
+    let still_alive = client
+        .post(format!("{base}/api/drawers"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({"limit": 1}))
+        .send()
+        .await
+        .expect("post-probe response");
+    let payload: Value = still_alive.json().await.expect("post-probe json");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["data"]["total"], 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_tunnels_derive_passive_bridge_rooms() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(&tempdir);
+    seed_passive_bridge_room(&config);
+    let handle = start_test_server(config, true).await;
+    let base = format!("http://{}", handle.addr);
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/api/tunnels"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({"wing_a":"alpha","wing_b":"beta"}))
+        .send()
+        .await
+        .expect("passive tunnels response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value = response.json().await.expect("passive tunnels json");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["data"]["total"], 1);
+    assert_eq!(payload["data"]["count"], 1);
+    let tunnel = &payload["data"]["tunnels"][0];
+    assert_eq!(tunnel["room"], "shared");
+    assert_eq!(tunnel["wings"], json!(["alpha", "beta"]));
+    assert_eq!(tunnel["halls"], json!(["hall_alpha", "hall_beta"]));
+    assert_eq!(tunnel["count"], 2);
+    assert_eq!(tunnel["recent"], "2024-01-03");
+
+    let explicit_response = client
+        .post(format!("{base}/api/tunnels"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("explicit tunnels response");
+    let explicit_payload: Value = explicit_response
+        .json()
+        .await
+        .expect("explicit tunnels json");
+    assert_eq!(explicit_payload["ok"], true);
+    assert_eq!(explicit_payload["data"]["total"], 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webui_readonly_overview_and_diary_do_not_mutate_storage() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(&tempdir);
+    std::fs::create_dir_all(config.palace_dir()).expect("create palace dir");
+    let vectors = Connection::open(config.vectors_db_path()).expect("open vectors db");
+    VectorStorage::ensure_schema(&vectors).expect("ensure vectors schema");
+    drop(vectors);
+    let legacy = Connection::open(config.diary_db_path()).expect("open legacy diary db");
+    legacy
+        .execute(
+            "CREATE TABLE diary_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )",
+            [],
+        )
+        .expect("create legacy diary schema");
+    legacy
+        .execute(
+            "INSERT INTO diary_entries (agent, content, timestamp) VALUES (?1, ?2, ?3)",
+            params![
+                "tester",
+                "legacy diary must not migrate during read-only explore",
+                "2024-01-01T00:00:00Z"
+            ],
+        )
+        .expect("insert legacy diary row");
+    drop(legacy);
+
+    let handle = start_test_server(config.clone(), true).await;
+    let base = format!("http://{}", handle.addr);
+    let client = reqwest::Client::new();
+    assert_eq!(memory_count(&config), 0);
+    assert!(!sqlite_table_exists(&config, "tunnels"));
+
+    let overview = client
+        .post(format!("{base}/api/overview"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("overview response");
+    let overview_payload: Value = overview.json().await.expect("overview json");
+    assert_eq!(overview_payload["ok"], true);
+    assert!(
+        !sqlite_table_exists(&config, "tunnels"),
+        "read-only overview created the tunnels table"
+    );
+
+    let diary = client
+        .post(format!("{base}/api/diary"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({"agent_name":"tester","last_n":10}))
+        .send()
+        .await
+        .expect("diary response");
+    let diary_payload: Value = diary.json().await.expect("diary json");
+    assert_eq!(diary_payload["ok"], true);
+    assert_eq!(diary_payload["data"]["result"]["total"], 0);
+    assert_eq!(
+        memory_count(&config),
+        0,
+        "read-only diary migrated legacy rows into memories"
+    );
+    assert!(
+        !config
+            .config_dir
+            .join("diary_palace_migration.json")
+            .exists(),
+        "read-only diary wrote migration bookkeeping"
+    );
 
     handle.shutdown().await;
 }
