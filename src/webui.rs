@@ -296,9 +296,11 @@ fn derive_graph_stats(taxonomy: &Value, explicit_count: usize) -> Value {
         if wing_count >= 2 {
             tunnel_rooms += 1;
             total_edges += wing_count * (wing_count - 1) / 2;
+            let mut sorted_wings = wings.iter().collect::<Vec<_>>();
+            sorted_wings.sort();
             multi_wing_rooms.push(json!({
                 "room": room,
-                "wings": wings.iter().collect::<Vec<_>>(),
+                "wings": sorted_wings,
                 "count": room_counts.get(room).copied().unwrap_or(0),
             }));
         }
@@ -611,7 +613,7 @@ async fn drawers_data(state: &ServeState, input: &Value) -> Result<Value> {
         "count": count,
         "offset": offset,
         "limit": limit,
-        "has_more": (offset as u64 + limit as u64) < total,
+        "has_more": (offset as u64 + count as u64) < total,
         "hub_connected": true,
         "fast_path": true,
     }))
@@ -876,7 +878,7 @@ async fn diary_data(state: &ServeState, input: &Value) -> Result<Value> {
                 "wing": drawer.get("wing").and_then(Value::as_str).unwrap_or(""),
                 "date": filed_at.get(..10).unwrap_or(filed_at),
                 "timestamp": filed_at,
-                "topic": drawer.get("topic").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("diary"),
+                "topic": drawer.get("hall").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or("diary"),
                 "content": drawer.get("content").and_then(Value::as_str).unwrap_or(""),
             })
         })
