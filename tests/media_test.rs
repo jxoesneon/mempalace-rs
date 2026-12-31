@@ -171,14 +171,14 @@ fn write_drawer_db(path: &Path, ids: &[i64]) {
     }
 }
 
-fn empty_text_results() -> Value {
-    json!({"query":"needle", "results": []})
+fn empty_text_results(query: &str) -> Value {
+    json!({"query": query, "results": []})
 }
 
 fn merged_search(index: &MediaIndex, embedder: Option<&dyn MediaEmbedder>, query: &str) -> Value {
     search_with_media(MediaSearchRequest {
         query,
-        text_results: empty_text_results(),
+        text_results: empty_text_results(query),
         index: Some(index),
         embedder,
         wing: None,
@@ -527,7 +527,7 @@ fn include_media_is_opt_in_and_formatting_is_human_readable() {
 
     let without_media = search_with_media(MediaSearchRequest {
         query: "needle fixture",
-        text_results: empty_text_results(),
+        text_results: empty_text_results("needle fixture"),
         index: Some(&index),
         embedder: None,
         wing: None,
@@ -548,7 +548,7 @@ fn include_media_is_opt_in_and_formatting_is_human_readable() {
 
     let err = search_with_media(MediaSearchRequest {
         query: "needle",
-        text_results: empty_text_results(),
+        text_results: empty_text_results("needle"),
         index: Some(&index),
         embedder: None,
         wing: None,
@@ -879,7 +879,7 @@ fn search_filters_cutoff_dates_and_empty_rendering() {
     let request = |query: &str, wing, source_file, max_distance, since, before| {
         search_with_media(MediaSearchRequest {
             query,
-            text_results: empty_text_results(),
+            text_results: empty_text_results(query),
             index: Some(&index),
             embedder: None,
             wing,
@@ -993,7 +993,7 @@ fn query_provider_failures_and_dimension_mismatch_use_explicit_fallback() {
 fn missing_media_index_is_graceful_and_result_count_is_validated() {
     let merged = search_with_media(MediaSearchRequest {
         query: "needle",
-        text_results: empty_text_results(),
+        text_results: empty_text_results("needle"),
         index: None,
         embedder: None,
         wing: None,
@@ -1012,7 +1012,7 @@ fn missing_media_index_is_graceful_and_result_count_is_validated() {
 
     let err = search_with_media(MediaSearchRequest {
         query: "needle",
-        text_results: empty_text_results(),
+        text_results: empty_text_results("needle"),
         index: None,
         embedder: None,
         wing: None,
