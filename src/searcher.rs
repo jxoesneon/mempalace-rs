@@ -4,6 +4,7 @@ mod lexical_search;
 use self::lexical_search::{lexical_search, merge_union_hits, HybridHit, LexicalHit};
 pub use self::lexical_search::{HybridFusion, SearchOptions, SearchStrategy};
 use crate::config::MempalaceConfig;
+use crate::query_sanitizer::{sanitize_query, SanitizeMethod, SanitizeResult};
 use crate::storage::MemoryStack;
 use crate::vector_storage::{MemoryRecord, SearchFilters, VectorStorage};
 use anyhow::Result;
@@ -12,6 +13,26 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 // Note: Custom VectorStorage (fastembed + usearch + rusqlite) is used.
+
+fn sanitized_search_query(query: &str) -> (String, SanitizeResult) {
+    let sanitized = sanitize_query(query);
+    (sanitized.clean_query.clone(), sanitized)
+}
+
+fn attach_sanitizer_report(result: &mut serde_json::Value, sanitized: &SanitizeResult) {
+    if !sanitized.was_sanitized {
+        return;
+    }
+    result["query_sanitized"] = serde_json::Value::Bool(true);
+    result["sanitizer"] = serde_json::json!({
+        "method": sanitized.method.to_string(),
+        "original_length": sanitized.original_length,
+        "clean_length": sanitized.clean_length,
+        "truncated": sanitized.method == SanitizeMethod::TailTruncation,
+        "clean_query": sanitized.clean_query,
+        "instruction_marker": sanitized.instruction_marker,
+    });
+}
 
 type HybridDisplayParts = (
     Vec<String>,
@@ -387,13 +408,20 @@ impl Searcher {
         n_results: usize,
         options: SearchOptions,
     ) -> Result<String> {
-        let hits = self.search_hits(query, wing.clone(), room.clone(), n_results, &options)?;
+        let (clean_query, _) = sanitized_search_query(query);
+        let hits = self.search_hits(
+            &clean_query,
+            wing.clone(),
+            room.clone(),
+            n_results,
+            &options,
+        )?;
         if hits.is_empty() {
-            return Ok(format!("\n  No results found for: \"{}\"", query));
+            return Ok(format!("\n  No results found for: \"{}\"", clean_query));
         }
         let (docs, metas, dists) = Self::hybrid_display_parts(&hits);
         Ok(Self::format_search_results(
-            query,
+            &clean_query,
             wing.as_ref(),
             room.as_ref(),
             &docs,
@@ -514,14 +542,23 @@ impl Searcher {
         n_results: usize,
         options: SearchOptions,
     ) -> Result<serde_json::Value> {
-        let hits = self.search_hits(query, wing.clone(), room.clone(), n_results, &options)?;
-        Ok(Self::format_hybrid_json_results(
-            query,
+        let (clean_query, sanitized) = sanitized_search_query(query);
+        let hits = self.search_hits(
+            &clean_query,
+            wing.clone(),
+            room.clone(),
+            n_results,
+            &options,
+        )?;
+        let mut result = Self::format_hybrid_json_results(
+            &clean_query,
             wing.as_ref(),
             room.as_ref(),
             &hits,
             &options,
-        ))
+        );
+        attach_sanitizer_report(&mut result, &sanitized);
+        Ok(result)
     }
 }
 

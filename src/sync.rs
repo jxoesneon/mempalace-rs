@@ -331,6 +331,21 @@ pub struct OrphanSyncReport {
     pub deleted: usize,
     pub dry_run: bool,
     pub index_updated: bool,
+    /// Rows skipped because retention metadata says they are user memory,
+    /// not a reproducible index of their source file.
+    pub preserved: usize,
+}
+
+pub(crate) fn memories_has_metadata_json(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(memories)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "metadata_json" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn normalize_path_str(path: &Path) -> String {
@@ -437,38 +452,47 @@ pub fn prune_orphans(
         })
         .collect();
 
-    let rows: Vec<(i64, String, String, String)> = if let Some(wing) = options.wing.as_deref() {
-        let mut stmt = conn.prepare(
-            "SELECT id, wing, room, source_file FROM memories \
-             WHERE source_file IS NOT NULL AND wing = ?1 ORDER BY id",
-        )?;
-        let mapped = stmt
-            .query_map(params![wing], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        mapped
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, wing, room, source_file FROM memories \
-             WHERE source_file IS NOT NULL ORDER BY id",
-        )?;
-        let mapped = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        mapped
+    let rows: Vec<(i64, String, String, String, Option<String>)> = {
+        let has_metadata_json = memories_has_metadata_json(&conn)?;
+        let metadata_column = if has_metadata_json {
+            "metadata_json"
+        } else {
+            "NULL"
+        };
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+        )> {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        };
+        if let Some(wing) = options.wing.as_deref() {
+            let sql = format!(
+                "SELECT id, wing, room, source_file, {metadata_column} FROM memories                  WHERE source_file IS NOT NULL AND wing = ?1 ORDER BY id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt
+                .query_map(params![wing], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            mapped
+        } else {
+            let sql = format!(
+                "SELECT id, wing, room, source_file, {metadata_column} FROM memories                  WHERE source_file IS NOT NULL ORDER BY id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt
+                .query_map([], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            mapped
+        }
     };
 
     let mut report = OrphanSyncReport {
@@ -477,7 +501,12 @@ pub fn prune_orphans(
     };
     let mut gitignore_cache: HashMap<PathBuf, Option<Gitignore>> = HashMap::new();
 
-    for (id, wing, room, source_file) in rows {
+    for (id, wing, room, source_file, metadata_json) in rows {
+        if crate::retention::is_preserved_metadata_json(metadata_json.as_deref()) {
+            report.preserved += 1;
+            continue;
+        }
+
         let sf_path = Path::new(&source_file);
         let matched_root = if normalized_roots.is_empty() {
             None

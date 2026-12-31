@@ -60,22 +60,27 @@ pub fn apply_mcp_shape(body: &str, mcp: &str) -> Result<String> {
     }
 }
 
+fn normalize_line_endings(body: &str) -> String {
+    body.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Keep the coordination section inline, or replace it with a skill pointer.
 pub fn apply_coordination_shape(body: &str, coordination: &str) -> Result<String> {
+    let normalized_body = normalize_line_endings(body);
     match coordination {
-        "inline" => Ok(body.to_string()),
+        "inline" => Ok(normalized_body),
         "skill" => {
-            let Some(heading_pos) = body.find(COORDINATION_HEADING) else {
+            let Some(heading_pos) = normalized_body.find(COORDINATION_HEADING) else {
                 bail!("rules template lost its 'Coordination (logstream):' section");
             };
             let section_start = heading_pos + COORDINATION_HEADING.len();
-            let section = &body[section_start..];
+            let section = &normalized_body[section_start..];
             let Some(inbox_pos) = section.find(INBOX_RULE) else {
                 bail!("rules template lost its logstream inbox rule");
             };
             Ok(format!(
                 "{}{}{}",
-                &body[..section_start],
+                &normalized_body[..section_start],
                 &section[..inbox_pos],
                 COORDINATION_SKILL_POINTER
             ))
@@ -102,7 +107,7 @@ pub fn render_shared_brain_rules(
     let harness = validate_identity_component("harness", harness)?;
     let project = validate_identity_component("project", project)?;
 
-    let body = SHARED_BRAIN_RULES
+    let body = normalize_line_endings(SHARED_BRAIN_RULES)
         .replace("<HOST>", &host)
         .replace("<HARNESS>", &harness)
         .replace("<PROJECT>", &project);
@@ -175,5 +180,23 @@ mod tests {
             .next()
             .unwrap()
             .contains("--coordination skill"));
+    }
+
+    #[test]
+    fn skill_mode_replaces_coordination_detail_with_crlf_input() {
+        let crlf = "intro\r\nCoordination (logstream):\r\n\r\n- Inbox:\r\n  detail\r\n";
+        let skill = apply_coordination_shape(crlf, "skill").unwrap();
+        assert!(!skill.contains("  detail"));
+        assert!(skill.contains("load the `mempalace-logstream` skill"));
+        assert!(!skill.contains('\r'));
+    }
+
+    #[test]
+    fn inline_mode_normalizes_crlf_input() {
+        let crlf = "one\r\ntwo\rthree";
+        assert_eq!(
+            apply_coordination_shape(crlf, "inline").unwrap(),
+            "one\ntwo\nthree"
+        );
     }
 }

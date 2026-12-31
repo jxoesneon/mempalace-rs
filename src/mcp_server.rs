@@ -816,7 +816,9 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                     "since": { "type": "string", "description": "Inclusive ISO date/datetime lower bound" },
                     "before": { "type": "string", "description": "Exclusive ISO date/datetime upper bound" },
                     "max_distance": { "type": "number", "description": "Optional cosine distance cutoff (0=identical, 2=opposite)" },
-                    "candidate_strategy": { "type": "string", "enum": ["vector", "union", "lexical"], "default": "vector" }
+                    "candidate_strategy": { "type": "string", "enum": ["vector", "union", "lexical"], "default": "vector" },
+                    "include_media": { "type": "boolean", "default": false, "description": "Opt in to shared-cosine local media asset results" },
+                    "query_task": { "type": "string", "enum": ["search", "code"], "default": "search", "description": "Multimodal query task prompt shape" }
                 },
                 "required": ["query"]
             }
@@ -1654,19 +1656,39 @@ impl McpServer {
 
         let max_distance = options.max_distance;
         let comparison_options = options.clone();
+        let include_media = args
+            .get("include_media")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut retrieval_options = options;
+        if include_media {
+            retrieval_options.strategy = SearchStrategy::Vector;
+        }
         let mut results = self
             .searcher
-            .search_memories_with_options(query, wing.clone(), room.clone(), limit, options)
+            .search_memories_with_options(
+                query,
+                wing.clone(),
+                room.clone(),
+                limit,
+                retrieval_options,
+            )
             .await?;
 
         if let Some(cutoff) = max_distance {
             let mut filtered_count = 0usize;
             if cutoff > 0.0 && strategy == SearchStrategy::Vector {
-                let mut unfiltered_options = comparison_options;
+                let mut unfiltered_options = comparison_options.clone();
                 unfiltered_options.max_distance = None;
                 let unfiltered = self
                     .searcher
-                    .search_memories_with_options(query, wing, room, limit, unfiltered_options)
+                    .search_memories_with_options(
+                        query,
+                        wing.clone(),
+                        room.clone(),
+                        limit,
+                        unfiltered_options,
+                    )
                     .await?;
                 let before_len = unfiltered["results"].as_array().map_or(0, Vec::len);
                 let after_len = results["results"].as_array().map_or(0, Vec::len);
@@ -1674,6 +1696,30 @@ impl McpServer {
             }
             results["filtered_by_max_distance"] = json!(filtered_count);
             results["max_distance"] = json!(cutoff);
+        }
+
+        if include_media {
+            let query_task = args
+                .get("query_task")
+                .and_then(Value::as_str)
+                .unwrap_or("search");
+            let media_embedder = crate::media_ingest::production_media_embedder(&self.config)?;
+            let media_index = crate::media_ingest::MediaIndex::open_for_config(&self.config).ok();
+            results =
+                crate::media_search::search_with_media(crate::media_search::MediaSearchRequest {
+                    query,
+                    text_results: results,
+                    index: media_index.as_ref(),
+                    embedder: media_embedder
+                        .as_ref()
+                        .map(|embedder| embedder as &dyn crate::media::MediaEmbedder),
+                    wing: wing.as_deref(),
+                    room: room.as_deref(),
+                    n_results: limit,
+                    include_media: true,
+                    query_task,
+                    options: comparison_options,
+                })?;
         }
 
         Ok(results)
@@ -2593,22 +2639,39 @@ impl McpServer {
         let mut protected_count = 0usize;
         let mut sample = Vec::new();
         let mut deleted = 0usize;
+        let mut preserve_count = 0usize;
+        let mut index_current_count = 0usize;
+        let mut unknown_count = 0usize;
 
         if dry_run {
             if let Some(conn) = self.open_vectors_db_readonly()? {
-                let mut stmt = conn.prepare(
-                    "SELECT id, wing, room, text_content FROM memories WHERE source_file = ?1 ORDER BY id ASC",
-                )?;
+                let metadata_column = if crate::sync::memories_has_metadata_json(&conn)? {
+                    "metadata_json"
+                } else {
+                    "NULL"
+                };
+                let sql = format!(
+                    "SELECT id, wing, room, text_content, {metadata_column} FROM memories WHERE source_file = ?1 ORDER BY id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![source_file], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, wing, room, content) = row?;
+                    let (id, wing, room, content, metadata_json) = row?;
+                    let retention_class =
+                        crate::retention::retention_class_metadata_json(metadata_json.as_deref());
+                    match retention_class {
+                        crate::retention::PRESERVE => preserve_count += 1,
+                        crate::retention::INDEX_CURRENT => index_current_count += 1,
+                        _ => unknown_count += 1,
+                    }
                     let protected = is_protected_wing(&wing);
                     if protected {
                         protected_count += 1;
@@ -2620,6 +2683,7 @@ impl McpServer {
                             "wing": wing,
                             "room": room,
                             "protected": protected,
+                            "retention_class": retention_class,
                             "content_preview": content_preview(&content)
                         }));
                     }
@@ -2630,9 +2694,15 @@ impl McpServer {
             let store = guard
                 .as_mut()
                 .ok_or_else(|| anyhow!("Vector storage unavailable"))?;
-            let mut stmt = store.db.prepare(
-                "SELECT id, wing, room, text_content FROM memories WHERE source_file = ?1 ORDER BY id ASC",
-            )?;
+            let metadata_column = if crate::sync::memories_has_metadata_json(&store.db)? {
+                "metadata_json"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT id, wing, room, text_content, {metadata_column} FROM memories WHERE source_file = ?1 ORDER BY id ASC"
+            );
+            let mut stmt = store.db.prepare(&sql)?;
             let rows = stmt
                 .query_map(params![source_file], |r| {
                     Ok((
@@ -2640,12 +2710,20 @@ impl McpServer {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
 
-            for (id, wing, room, content) in rows {
+            for (id, wing, room, content, metadata_json) in rows {
+                let retention_class =
+                    crate::retention::retention_class_metadata_json(metadata_json.as_deref());
+                match retention_class {
+                    crate::retention::PRESERVE => preserve_count += 1,
+                    crate::retention::INDEX_CURRENT => index_current_count += 1,
+                    _ => unknown_count += 1,
+                }
                 let protected = is_protected_wing(&wing);
                 if protected {
                     protected_count += 1;
@@ -2657,6 +2735,7 @@ impl McpServer {
                         "wing": wing,
                         "room": room,
                         "protected": protected,
+                        "retention_class": retention_class,
                         "content_preview": content_preview(&content)
                     }));
                 }
@@ -2704,6 +2783,11 @@ impl McpServer {
             "matched": matched_ids.len(),
             "deleted": deleted,
             "skipped_protected": protected_count,
+            "by_class": {
+                "preserve": preserve_count,
+                "index_current": index_current_count,
+                "unknown": unknown_count
+            },
             "sample": sample,
             "revisions_purged": revisions_purged,
             "revisions_deleted": revisions_purged
