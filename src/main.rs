@@ -920,6 +920,8 @@ pub enum HookCommands {
         )]
         harness: String,
     },
+    #[command(about = "Internal detached diary checkpoint worker", hide = true)]
+    CheckpointWorker { payload_path: String },
 }
 
 #[derive(Subcommand)]
@@ -2834,22 +2836,22 @@ async fn run_app(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    if let Commands::Hook {
-        hook_command: HookCommands::Run {
-            ref hook,
-            ref harness,
-        },
-    } = cli.command
-    {
+    if let Commands::Hook { ref hook_command } = cli.command {
         let config = MempalaceConfig::default();
-        let stdin = std::io::stdin();
-        let output = mempalace_rs::hooks_cli::execute_hook_stdin(
-            hook,
-            harness,
-            stdin.lock(),
-            &config.config_dir,
-        )?;
-        println!("{}", serde_json::to_string(&output)?);
+        match hook_command {
+            HookCommands::Run { hook, harness } => {
+                let output =
+                    mempalace_rs::hook_automation::run_hook_from_stdin(hook, harness, &config)?;
+                println!("{}", serde_json::to_string(&output)?);
+            }
+            HookCommands::CheckpointWorker { payload_path } => {
+                mempalace_rs::hook_automation::process_diary_checkpoint_file(
+                    std::path::Path::new(payload_path),
+                    &config,
+                )
+                .await?;
+            }
+        }
         return Ok(());
     }
 

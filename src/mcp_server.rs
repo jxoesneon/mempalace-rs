@@ -1350,7 +1350,8 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                     "content": { "type": "string", "description": "Alias for 'entry'" },
                     "topic": { "type": "string" },
                     "wing": { "type": "string" }
-                }
+                },
+                "required": ["agent_name"]
             }
         },
         {
@@ -1361,9 +1362,10 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
                 "properties": {
                     "agent_name": { "type": "string", "description": "Agent name (upstream canonical)" },
                     "agent": { "type": "string", "description": "Legacy alias for 'agent_name'" },
-                    "last_n": { "type": "integer", "default": 5 },
+                    "last_n": { "type": "integer", "default": 10 },
                     "wing": { "type": "string" }
-                }
+                },
+                "required": ["agent_name"]
             }
         },
         {
@@ -3570,30 +3572,58 @@ impl McpServer {
 
         let content = extract_alias_str(args, &["entry", "content", "summary"])
             .ok_or_else(|| anyhow!("Missing entry (or alias content/summary)"))?;
+        let topic = args["topic"].as_str().unwrap_or("general");
+        let wing = args["wing"].as_str();
 
-        diary::write_diary_for_config(&self.config, &agent, content)?;
-
-        let mut resp = json!({ "status": "success", "agent": agent, "agent_name": agent });
-        if let Some(topic) = args.get("topic").and_then(|v| v.as_str()) {
-            resp["topic"] = json!(topic);
-        }
-        if let Some(wing) = args.get("wing").and_then(|v| v.as_str()) {
-            resp["wing"] = json!(wing);
-        }
-        Ok(resp)
+        let write = match diary::write_palace_diary(&self.config, &agent, content, topic, wing) {
+            Ok(write) => write,
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<crate::write_routing::WriteLockHeld>()
+                        .is_some()
+                }) =>
+            {
+                return Ok(json!({
+                    "status": "error",
+                    "success": false,
+                    "error": err.to_string(),
+                    "error_class": crate::write_routing::LOCK_REFUSAL_ERROR_CLASS,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(json!({
+            "status": "success",
+            "success": true,
+            "agent": write.agent,
+            "agent_name": write.agent,
+            "topic": write.topic,
+            "wing": write.wing,
+            "entry_id": write.entry_id,
+            "chunks": write.chunks,
+            "timestamp": write.timestamp,
+            "memory_ids": write.memory_ids
+        }))
     }
 
     pub async fn mempalace_diary_read(&self, args: &Value) -> Result<Value> {
         let agent_input = extract_alias_str(args, &["agent_name", "agent"])
             .ok_or_else(|| anyhow!("Missing agent_name (or legacy agent)"))?;
-        let last_n = args["last_n"].as_u64().unwrap_or(5).min(1000) as usize;
+        let last_n = args["last_n"].as_u64().unwrap_or(10).min(100) as usize;
+        let wing = args["wing"].as_str();
 
         // Reads must apply the same "(via MCP)" tagging mempalace_diary_write
         // enforces, or a caller who never learns the tagged form gets an empty
         // result for entries that do exist.
         let agent = tag_via_mcp(agent_input);
-        let entries = diary::read_diary_for_config(&self.config, &agent, last_n)?;
-        Ok(json!({ "entries": entries }))
+        let entries = diary::read_palace_diary(&self.config, &agent, last_n, wing)?;
+        Ok(json!({
+            "agent": agent,
+            "entries": entries,
+            "total": entries.len(),
+            "showing": entries.len()
+        }))
     }
 
     pub async fn mempalace_prune(&self, args: &Value) -> Result<Value> {
