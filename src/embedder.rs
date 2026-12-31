@@ -347,36 +347,22 @@ pub fn write_palace_embedder_identity(
     Ok(())
 }
 
-/// Validate the active provider against `palace_meta`, recording it for a new
-/// empty palace. A populated legacy palace with no identity is opened in the
-/// upstream `unknown` state with a warning instead of being silently relabeled.
-pub fn validate_or_record_palace_embedder_identity(
-    conn: &Connection,
-    current: &EmbedderIdentity,
-) -> Result<()> {
+fn canonical_active_embedder_identity(current: &EmbedderIdentity) -> Result<EmbedderIdentity> {
     if current.model_name.trim().is_empty() || current.dimensions == 0 {
         return Err(anyhow!(
             "active embedder identity is incomplete; refusing to open vector storage"
         ));
     }
-    let current = EmbedderIdentity::new(
+    Ok(EmbedderIdentity::new(
         canonical_embedding_model_name(&current.model_name),
         current.dimensions,
-    );
-    ensure_palace_meta_table(conn)?;
+    ))
+}
 
-    let Some(stored) = read_palace_embedder_identity(conn)? else {
-        if memory_row_count(conn)? == 0 {
-            write_palace_embedder_identity(conn, &current)?;
-        } else {
-            tracing::warn!(
-                "palace has vectors but no recorded embedder identity; assuming current model '{}'. Run `mempalace palace set-embedder --model <name>` to record it.",
-                current.model_name
-            );
-        }
-        return Ok(());
-    };
-
+fn validate_stored_embedder_identity(
+    stored: &EmbedderIdentity,
+    current: &EmbedderIdentity,
+) -> Result<()> {
     if stored.dimensions != 0 && stored.dimensions != current.dimensions {
         return Err(anyhow!(
             "Embedding dimension mismatch: palace recorded {} dimensions, active embedder '{}' produces {}. Set the embedder back to the palace configuration or re-embed with `mempalace repair rebuild-index`.",
@@ -392,6 +378,46 @@ pub fn validate_or_record_palace_embedder_identity(
             current.model_name
         ));
     }
+    Ok(())
+}
+
+fn warn_unrecorded_embedder_identity(current: &EmbedderIdentity) {
+    tracing::warn!(
+        "palace has vectors but no recorded embedder identity; assuming current model '{}'. Run `mempalace palace set-embedder --model <name>` to record it.",
+        current.model_name
+    );
+}
+
+fn has_palace_meta_table(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'palace_meta')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .context("failed to inspect palace_meta table")
+}
+
+/// Validate the active provider against `palace_meta`, recording it for a new
+/// empty palace. A populated legacy palace with no identity is opened in the
+/// upstream `unknown` state with a warning instead of being silently relabeled.
+pub fn validate_or_record_palace_embedder_identity(
+    conn: &Connection,
+    current: &EmbedderIdentity,
+) -> Result<()> {
+    let current = canonical_active_embedder_identity(current)?;
+    ensure_palace_meta_table(conn)?;
+
+    let Some(stored) = read_palace_embedder_identity(conn)? else {
+        if memory_row_count(conn)? == 0 {
+            write_palace_embedder_identity(conn, &current)?;
+        } else {
+            warn_unrecorded_embedder_identity(&current);
+        }
+        return Ok(());
+    };
+
+    validate_stored_embedder_identity(&stored, &current)?;
     if stored.dimensions == 0 {
         write_palace_embedder_identity(conn, &current)?;
         tracing::info!(
@@ -401,6 +427,28 @@ pub fn validate_or_record_palace_embedder_identity(
         );
     }
     Ok(())
+}
+
+/// Validate embedder compatibility without creating or updating palace metadata.
+pub fn validate_palace_embedder_identity_readonly(
+    conn: &Connection,
+    current: &EmbedderIdentity,
+) -> Result<()> {
+    let current = canonical_active_embedder_identity(current)?;
+    if !has_palace_meta_table(conn)? {
+        if memory_row_count(conn)? != 0 {
+            warn_unrecorded_embedder_identity(&current);
+        }
+        return Ok(());
+    }
+
+    let Some(stored) = read_palace_embedder_identity(conn)? else {
+        if memory_row_count(conn)? != 0 {
+            warn_unrecorded_embedder_identity(&current);
+        }
+        return Ok(());
+    };
+    validate_stored_embedder_identity(&stored, &current)
 }
 
 /// Record or force-override a palace's embedder identity, mirroring upstream

@@ -86,6 +86,7 @@ pub mod sync;
 pub mod update_cli;
 pub mod vector_backend;
 pub mod vector_storage;
+mod webui;
 pub use vector_backend::{VectorBackend, VectorBackendKind, VectorHit};
 pub use vector_storage::{MemoryRecord, TemporalRange, VectorStorage};
 pub mod wal;

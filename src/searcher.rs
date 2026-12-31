@@ -44,6 +44,16 @@ type HybridDisplayParts = (
 pub struct Searcher {
     pub config: MempalaceConfig,
     pub store: std::sync::Mutex<Option<VectorStorage>>,
+    readonly_store: std::sync::Mutex<Option<VectorStorage>>,
+}
+
+struct UnionHitInput<'a> {
+    query: &'a str,
+    wing: Option<&'a str>,
+    room: Option<&'a str>,
+    filters: &'a SearchFilters,
+    n_results: usize,
+    options: &'a SearchOptions,
 }
 
 fn vector_candidate_pool_size(n_results: usize, date_window_active: bool) -> usize {
@@ -60,6 +70,7 @@ impl Searcher {
         Searcher {
             config,
             store: std::sync::Mutex::new(None),
+            readonly_store: std::sync::Mutex::new(None),
         }
     }
 
@@ -81,6 +92,25 @@ impl Searcher {
             *store_guard = Some(store);
         }
         Ok(store_guard)
+    }
+
+    fn open_vector_storage_readonly(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<VectorStorage>>> {
+        let mut guard = match self.readonly_store.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                guard
+            }
+        };
+        if guard.is_none() {
+            if let Some(store) = VectorStorage::open_readonly_for_config(&self.config)? {
+                *guard = Some(store);
+            }
+        }
+        Ok(guard)
     }
 
     pub fn add_memory(
@@ -221,6 +251,51 @@ impl Searcher {
         Ok(Some(conn))
     }
 
+    fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(anyhow::Error::from)
+    }
+
+    fn open_lexical_connection_readonly(&self) -> Result<Option<Connection>> {
+        let db_path = self.config.vectors_db_path();
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !Self::sqlite_table_exists(&conn, "memories")?
+            || !Self::sqlite_table_exists(&conn, "memories_fts")?
+        {
+            return Ok(None);
+        }
+        Ok(Some(conn))
+    }
+
+    fn run_lexical_search_with_access(
+        &self,
+        query: &str,
+        wing: Option<&str>,
+        room: Option<&str>,
+        filters: &SearchFilters,
+        limit: usize,
+        read_only: bool,
+    ) -> Result<Vec<LexicalHit>> {
+        let conn = if read_only {
+            self.open_lexical_connection_readonly()?
+        } else {
+            self.open_lexical_connection()?
+        };
+        let Some(conn) = conn else {
+            return Ok(vec![]);
+        };
+        lexical_search(&conn, query, wing, room, filters, limit)
+    }
+
     fn run_lexical_search(
         &self,
         query: &str,
@@ -229,10 +304,209 @@ impl Searcher {
         filters: &SearchFilters,
         limit: usize,
     ) -> Result<Vec<LexicalHit>> {
-        let Some(conn) = self.open_lexical_connection()? else {
+        self.run_lexical_search_with_access(query, wing, room, filters, limit, false)
+    }
+
+    fn vector_hits(
+        &self,
+        store: Option<&VectorStorage>,
+        query: &str,
+        wing: Option<&str>,
+        room: Option<&str>,
+        filters: &SearchFilters,
+        n_results: usize,
+    ) -> Result<Vec<HybridHit>> {
+        let Some(store) = store else {
             return Ok(vec![]);
         };
-        lexical_search(&conn, query, wing, room, filters, limit)
+        let date_window_active = filters.since_epoch.is_some() || filters.before_epoch.is_some();
+        let mut records = store.search_filtered_with_filters(
+            query,
+            wing,
+            room,
+            vector_candidate_pool_size(n_results, date_window_active),
+            None,
+            Some(filters),
+        )?;
+        records.truncate(n_results);
+        Ok(records.into_iter().map(HybridHit::from_vector).collect())
+    }
+
+    fn union_hits(
+        &self,
+        store: Option<&VectorStorage>,
+        input: UnionHitInput<'_>,
+        read_only: bool,
+    ) -> Result<Vec<HybridHit>> {
+        let query = input.query;
+        let wing = input.wing;
+        let room = input.room;
+        let filters = input.filters;
+        let n_results = input.n_results;
+        let options = input.options;
+        let mut vector_records = Vec::new();
+        let mut query_vector = None;
+        if let Some(store) = store {
+            let date_window_active =
+                filters.since_epoch.is_some() || filters.before_epoch.is_some();
+            vector_records = store.search_filtered_with_filters(
+                query,
+                wing,
+                room,
+                vector_candidate_pool_size(n_results, date_window_active),
+                None,
+                Some(filters),
+            )?;
+            vector_records.truncate(n_results);
+            query_vector = store.embed_single(query).ok();
+        }
+
+        let vector_ids: std::collections::HashSet<i64> =
+            vector_records.iter().map(|record| record.id).collect();
+        let lexical_hits = if read_only {
+            self.run_lexical_search_with_access(
+                query,
+                wing,
+                room,
+                filters,
+                n_results.saturating_mul(3).max(n_results),
+                true,
+            )?
+        } else {
+            self.run_lexical_search(
+                query,
+                wing,
+                room,
+                filters,
+                n_results.saturating_mul(3).max(n_results),
+            )?
+        };
+
+        let cutoff = filters.max_distance.filter(|distance| *distance > 0.0);
+        let mut lexical_distances = HashMap::new();
+        let mut admitted_lexical = Vec::new();
+        for hit in lexical_hits {
+            let id = hit.memory.id;
+            let distance = if vector_ids.contains(&id) {
+                vector_records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .map(|record| 1.0 - record.score)
+            } else {
+                match (store, query_vector.as_ref()) {
+                    (Some(store), Some(vector)) => store.vector_distance_for_memory(vector, id),
+                    _ => None,
+                }
+            };
+            lexical_distances.insert(id, distance);
+            let vector_path_missing = !vector_ids.contains(&id);
+            if vector_path_missing
+                && cutoff.is_some_and(|cutoff| distance.is_some_and(|d| d > cutoff))
+            {
+                continue;
+            }
+            // Upstream keeps a lexical candidate whose distance is
+            // unavailable and marks it as a fallback; the vector cutoff
+            // is deterministic for every candidate that has a distance.
+            admitted_lexical.push(hit);
+        }
+
+        let mut merged = merge_union_hits(
+            vector_records,
+            admitted_lexical,
+            &lexical_distances,
+            query,
+            options.fusion,
+            n_results,
+        );
+        if cutoff.is_some() {
+            for hit in &mut merged {
+                if hit.vector_distance.is_none() && hit.bm25_score.is_some() {
+                    hit.fallback_reason = Some("distance_unavailable".to_string());
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    fn search_hits_with_access(
+        &self,
+        query: &str,
+        wing: Option<String>,
+        room: Option<String>,
+        n_results: usize,
+        options: &SearchOptions,
+        read_only: bool,
+    ) -> Result<Vec<HybridHit>> {
+        let filters = options.parsed_filters()?;
+        match options.strategy {
+            SearchStrategy::Lexical => Ok(self
+                .run_lexical_search_with_access(
+                    query,
+                    wing.as_deref(),
+                    room.as_deref(),
+                    &filters,
+                    n_results,
+                    read_only,
+                )?
+                .into_iter()
+                .map(HybridHit::from_lexical)
+                .collect()),
+            SearchStrategy::Vector => {
+                if read_only {
+                    let store_guard = self.open_vector_storage_readonly()?;
+                    self.vector_hits(
+                        store_guard.as_ref(),
+                        query,
+                        wing.as_deref(),
+                        room.as_deref(),
+                        &filters,
+                        n_results,
+                    )
+                } else {
+                    let store_guard = self.open_vector_storage()?;
+                    self.vector_hits(
+                        store_guard.as_ref(),
+                        query,
+                        wing.as_deref(),
+                        room.as_deref(),
+                        &filters,
+                        n_results,
+                    )
+                }
+            }
+            SearchStrategy::Union => {
+                if read_only {
+                    let store_guard = self.open_vector_storage_readonly()?;
+                    self.union_hits(
+                        store_guard.as_ref(),
+                        UnionHitInput {
+                            query,
+                            wing: wing.as_deref(),
+                            room: room.as_deref(),
+                            filters: &filters,
+                            n_results,
+                            options,
+                        },
+                        true,
+                    )
+                } else {
+                    let store_guard = self.open_vector_storage()?;
+                    self.union_hits(
+                        store_guard.as_ref(),
+                        UnionHitInput {
+                            query,
+                            wing: wing.as_deref(),
+                            room: room.as_deref(),
+                            filters: &filters,
+                            n_results,
+                            options,
+                        },
+                        false,
+                    )
+                }
+            }
+        }
     }
 
     fn search_hits(
@@ -243,110 +517,18 @@ impl Searcher {
         n_results: usize,
         options: &SearchOptions,
     ) -> Result<Vec<HybridHit>> {
-        let filters = options.parsed_filters()?;
-        match options.strategy {
-            SearchStrategy::Lexical => Ok(self
-                .run_lexical_search(query, wing.as_deref(), room.as_deref(), &filters, n_results)?
-                .into_iter()
-                .map(HybridHit::from_lexical)
-                .collect()),
-            SearchStrategy::Vector => {
-                let store_guard = self.open_vector_storage()?;
-                let Some(store) = store_guard.as_ref() else {
-                    return Ok(vec![]);
-                };
-                let date_window_active =
-                    filters.since_epoch.is_some() || filters.before_epoch.is_some();
-                let mut records = store.search_filtered_with_filters(
-                    query,
-                    wing.as_deref(),
-                    room.as_deref(),
-                    vector_candidate_pool_size(n_results, date_window_active),
-                    None,
-                    Some(&filters),
-                )?;
-                records.truncate(n_results);
-                Ok(records.into_iter().map(HybridHit::from_vector).collect())
-            }
-            SearchStrategy::Union => {
-                let store_guard = self.open_vector_storage()?;
-                let store = store_guard.as_ref();
-                let mut vector_records = Vec::new();
-                let mut query_vector = None;
-                if let Some(store) = store {
-                    let date_window_active =
-                        filters.since_epoch.is_some() || filters.before_epoch.is_some();
-                    vector_records = store.search_filtered_with_filters(
-                        query,
-                        wing.as_deref(),
-                        room.as_deref(),
-                        vector_candidate_pool_size(n_results, date_window_active),
-                        None,
-                        Some(&filters),
-                    )?;
-                    vector_records.truncate(n_results);
-                    query_vector = store.embed_single(query).ok();
-                }
+        self.search_hits_with_access(query, wing, room, n_results, options, false)
+    }
 
-                let vector_ids: std::collections::HashSet<i64> =
-                    vector_records.iter().map(|record| record.id).collect();
-                let lexical_hits = self.run_lexical_search(
-                    query,
-                    wing.as_deref(),
-                    room.as_deref(),
-                    &filters,
-                    n_results.saturating_mul(3).max(n_results),
-                )?;
-
-                let cutoff = filters.max_distance.filter(|distance| *distance > 0.0);
-                let mut lexical_distances = HashMap::new();
-                let mut admitted_lexical = Vec::new();
-                for hit in lexical_hits {
-                    let id = hit.memory.id;
-                    let distance = if vector_ids.contains(&id) {
-                        vector_records
-                            .iter()
-                            .find(|record| record.id == id)
-                            .map(|record| 1.0 - record.score)
-                    } else {
-                        match (store, query_vector.as_ref()) {
-                            (Some(store), Some(vector)) => {
-                                store.vector_distance_for_memory(vector, id)
-                            }
-                            _ => None,
-                        }
-                    };
-                    lexical_distances.insert(id, distance);
-                    let vector_path_missing = !vector_ids.contains(&id);
-                    if vector_path_missing
-                        && cutoff.is_some_and(|cutoff| distance.is_some_and(|d| d > cutoff))
-                    {
-                        continue;
-                    }
-                    // Upstream keeps a lexical candidate whose distance is
-                    // unavailable and marks it as a fallback; the vector cutoff
-                    // is deterministic for every candidate that has a distance.
-                    admitted_lexical.push(hit);
-                }
-
-                let mut merged = merge_union_hits(
-                    vector_records,
-                    admitted_lexical,
-                    &lexical_distances,
-                    query,
-                    options.fusion,
-                    n_results,
-                );
-                if cutoff.is_some() {
-                    for hit in &mut merged {
-                        if hit.vector_distance.is_none() && hit.bm25_score.is_some() {
-                            hit.fallback_reason = Some("distance_unavailable".to_string());
-                        }
-                    }
-                }
-                Ok(merged)
-            }
-        }
+    fn search_hits_readonly(
+        &self,
+        query: &str,
+        wing: Option<String>,
+        room: Option<String>,
+        n_results: usize,
+        options: &SearchOptions,
+    ) -> Result<Vec<HybridHit>> {
+        self.search_hits_with_access(query, wing, room, n_results, options, true)
     }
 
     fn hybrid_display_parts(hits: &[HybridHit]) -> HybridDisplayParts {
@@ -544,6 +726,33 @@ impl Searcher {
     ) -> Result<serde_json::Value> {
         let (clean_query, sanitized) = sanitized_search_query(query);
         let hits = self.search_hits(
+            &clean_query,
+            wing.clone(),
+            room.clone(),
+            n_results,
+            &options,
+        )?;
+        let mut result = Self::format_hybrid_json_results(
+            &clean_query,
+            wing.as_ref(),
+            room.as_ref(),
+            &hits,
+            &options,
+        );
+        attach_sanitizer_report(&mut result, &sanitized);
+        Ok(result)
+    }
+
+    pub async fn search_memories_with_options_readonly(
+        &self,
+        query: &str,
+        wing: Option<String>,
+        room: Option<String>,
+        n_results: usize,
+        options: SearchOptions,
+    ) -> Result<serde_json::Value> {
+        let (clean_query, sanitized) = sanitized_search_query(query);
+        let hits = self.search_hits_readonly(
             &clean_query,
             wing.clone(),
             room.clone(),

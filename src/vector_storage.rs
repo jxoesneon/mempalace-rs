@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use fastembed::TextEmbedding;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use tracing::info;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
@@ -118,6 +118,78 @@ fn env_vector_backend_kind() -> Result<VectorBackendKind> {
 }
 
 impl VectorStorage {
+    fn table_exists(db: &Connection, table: &str) -> Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .with_context(|| format!("failed to inspect SQLite table {table}"))
+    }
+
+    /// Opens existing vector storage for read-only explorer queries.
+    ///
+    /// Missing or drifted schema is left untouched and simply degrades vector
+    /// results; repair remains the responsibility of mutating operational paths.
+    pub fn open_readonly_for_config(
+        config: &crate::config::MempalaceConfig,
+    ) -> Result<Option<Self>> {
+        let db_path = config.vectors_db_path();
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("Cannot open SQLite read-only at {:?}", db_path))?;
+        if !Self::table_exists(&db, "memories")? {
+            return Ok(None);
+        }
+
+        let (embedder, identity) = crate::embedder::embedder_for_config(config)?;
+        crate::embedder::validate_palace_embedder_identity_readonly(&db, &identity)?;
+        let dimensions = identity.dimensions;
+        if dimensions == 0 {
+            return Err(anyhow!(
+                "active embedder '{}' has unknown dimensions; refusing to open vector storage",
+                identity.model_name
+            ));
+        }
+
+        let vector_backend_kind = config.vector_backend_kind()?;
+        let index_path = config.vectors_index_path();
+        let index = if vector_backend_kind == VectorBackendKind::Usearch && index_path.exists() {
+            let idx = build_index(dimensions)?;
+            idx.load(
+                index_path
+                    .to_str()
+                    .ok_or_else(|| anyhow!("Non-UTF8 index path"))?,
+            )
+            .map_err(|e| anyhow!("Failed to load usearch index: {e}"))?;
+            idx
+        } else {
+            build_index(dimensions)?
+        };
+
+        let backend = match vector_backend_kind {
+            VectorBackendKind::Usearch => None,
+            VectorBackendKind::SqliteExact => Some(Box::new(
+                crate::backends::sqlite_exact::SqliteExactBackend::open_readonly(
+                    &db_path, dimensions,
+                )?,
+            ) as Box<dyn VectorBackend>),
+            VectorBackendKind::Qdrant | VectorBackendKind::Pgvector => None,
+        };
+
+        Ok(Some(Self {
+            embedder,
+            db,
+            index,
+            backend,
+            vector_backend_kind,
+            embedding_dimensions: dimensions,
+        }))
+    }
+
     /// Opens vector storage at the unified paths and backend resolved from `config`.
     ///
     /// This is the operational entry point used by mining, search, MCP, and

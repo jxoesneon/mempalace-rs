@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::vector_backend::{
     cosine_distance, sort_hits, validate_vector, VectorBackend, VectorHit,
@@ -76,12 +76,55 @@ impl SqliteExactBackend {
         Self::initialize(db, dimensions)
     }
 
+    /// Open an existing SQLite vector store without creating or repairing schema.
+    pub fn open_readonly(path: impl AsRef<Path>, dimensions: usize) -> Result<Self> {
+        if dimensions == 0 {
+            return Err(anyhow!("sqlite_exact dimensions must be positive"));
+        }
+        let path = path.as_ref();
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("cannot open sqlite_exact vectors read-only at {path:?}"))?;
+        if Self::table_exists(&db, "vector_backend_meta")? {
+            let stored: Option<String> = db
+                .query_row(
+                    "SELECT value FROM vector_backend_meta WHERE key = 'dimensions'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(stored) = stored {
+                let stored_dimensions = stored
+                    .parse::<usize>()
+                    .context("sqlite_exact dimensions metadata is not numeric")?;
+                if stored_dimensions != dimensions {
+                    return Err(anyhow!(
+                        "sqlite_exact dimension mismatch: store has {stored_dimensions}, requested {dimensions}"
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            db: Mutex::new(db),
+            dimensions,
+        })
+    }
+
     /// Create an in-memory backend. This is useful for deterministic tests.
     pub fn in_memory(dimensions: usize) -> Result<Self> {
         if dimensions == 0 {
             return Err(anyhow!("sqlite_exact dimensions must be positive"));
         }
         Self::initialize(Connection::open_in_memory()?, dimensions)
+    }
+
+    fn table_exists(db: &Connection, table: &str) -> Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .with_context(|| format!("failed to inspect sqlite_exact table {table}"))
     }
 
     fn initialize(db: Connection, dimensions: usize) -> Result<Self> {
@@ -115,6 +158,9 @@ impl SqliteExactBackend {
 
     fn rows(&self) -> Result<Vec<(u64, Vec<f32>)>> {
         let db = self.db.lock().expect("sqlite_exact mutex poisoned");
+        if !Self::table_exists(&db, "vector_backend_rows")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = db.prepare("SELECT key, embedding FROM vector_backend_rows")?;
         let rows = stmt
             .query_map([], |row| {
@@ -176,6 +222,9 @@ impl VectorBackend for SqliteExactBackend {
 
     fn len(&self) -> Result<usize> {
         let db = self.db.lock().expect("sqlite_exact mutex poisoned");
+        if !Self::table_exists(&db, "vector_backend_rows")? {
+            return Ok(0);
+        }
         let count = db.query_row("SELECT COUNT(*) FROM vector_backend_rows", [], |row| {
             row.get::<_, i64>(0)
         })?;
@@ -185,6 +234,9 @@ impl VectorBackend for SqliteExactBackend {
     fn contains(&self, key: u64) -> Result<bool> {
         let key = key_to_i64(key)?;
         let db = self.db.lock().expect("sqlite_exact mutex poisoned");
+        if !Self::table_exists(&db, "vector_backend_rows")? {
+            return Ok(false);
+        }
         let present: Option<i64> = db
             .query_row(
                 "SELECT 1 FROM vector_backend_rows WHERE key = ?1 LIMIT 1",

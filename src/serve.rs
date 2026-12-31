@@ -74,6 +74,7 @@ pub struct ServeConfig {
     /// MemPalace config directory. Never use this as a production identity
     /// without pinning/distributing the certificate to clients.
     pub tls_self_signed: bool,
+    pub ui: bool,
 }
 
 impl ServeConfig {
@@ -87,6 +88,7 @@ impl ServeConfig {
             tls_cert: None,
             tls_key: None,
             tls_self_signed: false,
+            ui: false,
         }
     }
 
@@ -103,6 +105,11 @@ impl ServeConfig {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    pub fn with_ui(mut self, ui: bool) -> Self {
+        self.ui = ui;
         self
     }
 }
@@ -131,13 +138,14 @@ impl ServeHandle {
     }
 }
 
-struct ServeState {
-    full_mcp: Arc<McpServer>,
+pub(crate) struct ServeState {
+    pub(crate) full_mcp: Arc<McpServer>,
     light_mcp: Arc<light_mcp_impl::LightMcpServer>,
-    token: Arc<String>,
-    read_only: bool,
+    pub(crate) token: Arc<String>,
+    pub(crate) read_only: bool,
     started: Instant,
-    tls: bool,
+    pub(crate) tls: bool,
+    ui: bool,
     sse_clients: Arc<AtomicUsize>,
     sse_max_clients: usize,
     enforce_host_pin: bool,
@@ -317,7 +325,7 @@ fn origin_allowed(origin: &str) -> bool {
         .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"))
 }
 
-fn forbidden() -> Response {
+pub(crate) fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
         axum::Json(json!({"error":"forbidden"})),
@@ -330,7 +338,7 @@ fn forbidden() -> Response {
 /// the operator's/proxy's responsibility. Browser Origins, when present, must
 /// be loopback regardless of bind because bearer tokens can otherwise be
 /// abused by a cross-site page in some local client configurations.
-fn request_rejected(state: &ServeState, headers: &HeaderMap) -> bool {
+pub(crate) fn request_rejected(state: &ServeState, headers: &HeaderMap) -> bool {
     if state.enforce_host_pin {
         let host = headers
             .get(header::HOST)
@@ -351,7 +359,7 @@ fn request_rejected(state: &ServeState, headers: &HeaderMap) -> bool {
     false
 }
 
-fn constant_time_token_eq(left: &str, right: &str) -> bool {
+pub(crate) fn constant_time_token_eq(left: &str, right: &str) -> bool {
     let left_hash = Sha256::digest(left.as_bytes());
     let right_hash = Sha256::digest(right.as_bytes());
     left_hash
@@ -361,7 +369,7 @@ fn constant_time_token_eq(left: &str, right: &str) -> bool {
         == 0
 }
 
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
+pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -369,7 +377,7 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
         .is_some_and(|presented| constant_time_token_eq(presented, token))
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         axum::Json(json!({"error":"unauthorized"})),
@@ -458,14 +466,25 @@ async fn statusz(State(state): State<Arc<ServeState>>, headers: HeaderMap) -> Re
     if !authorized(&headers, &state.token) {
         return unauthorized();
     }
+    let mut endpoints = vec![
+        "/mcp",
+        "/mcp/light",
+        "/healthz",
+        "/statusz",
+        "/logstream/stream",
+    ];
+    if state.ui {
+        endpoints.extend(["/ui/", "/api/overview", "/api/search", "/api/drawers"]);
+    }
     axum::Json(json!({
         "ok": true,
         "server": "mempalace-rs",
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": state.read_only,
         "tls": state.tls,
+        "ui": state.ui,
         "uptime_seconds": state.started.elapsed().as_secs(),
-        "endpoints": ["/mcp", "/mcp/light", "/healthz", "/statusz", "/logstream/stream"],
+        "endpoints": endpoints,
     }))
     .into_response()
 }
@@ -811,7 +830,7 @@ async fn mcp_method_not_allowed(
 }
 
 fn build_router(state: Arc<ServeState>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/statusz", get(statusz))
         .route(
@@ -830,7 +849,13 @@ fn build_router(state: Arc<ServeState>) -> Router {
         .route("/sync/version_vector", get(sync_version_vector))
         .route("/sync/ops", get(sync_ops))
         .route("/sync/artifact", get(sync_artifact))
-        .route("/sync/peers", get(sync_peers))
+        .route("/sync/peers", get(sync_peers));
+    let router = if state.ui {
+        crate::webui::add_routes(router)
+    } else {
+        router
+    };
+    router
         .layer(DefaultBodyLimit::max(HTTP_MAX_REQUEST_BYTES))
         .with_state(state)
 }
@@ -927,6 +952,7 @@ pub async fn start_serve_with_mcp(
         read_only: config.read_only,
         started: Instant::now(),
         tls: tls_acceptor.is_some(),
+        ui: config.ui,
         sse_clients: Arc::new(AtomicUsize::new(0)),
         sse_max_clients: std::env::var(SSE_MAX_CLIENTS_ENV)
             .ok()
@@ -998,6 +1024,7 @@ pub async fn start_serve_with_mcp(
 /// Run the remote MCP server in the foreground. Tokens are never printed;
 /// local clients read the generated token file or use their configured secret.
 pub async fn run_serve(config: ServeConfig) -> Result<()> {
+    let ui_enabled = config.ui;
     let handle = start_serve(config).await?;
     println!(
         "MemPalace MCP server listening on {}://{}:{}/mcp{}",
@@ -1013,5 +1040,13 @@ pub async fn run_serve(config: ServeConfig) -> Result<()> {
         handle.addr.ip(),
         handle.addr.port()
     );
+    if ui_enabled {
+        println!(
+            "  palace explorer: {}://{}:{}/ui/ (login at /ui/login with the bearer token)",
+            handle.scheme,
+            handle.addr.ip(),
+            handle.addr.port()
+        );
+    }
     handle.wait().await
 }

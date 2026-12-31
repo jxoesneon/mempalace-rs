@@ -9,7 +9,7 @@ use rmcp::service::{RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::Transport;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -373,7 +373,7 @@ impl McpServer {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(&path)?;
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         if !has_memories_table(&conn) {
             return Ok(None);
         }
@@ -1623,7 +1623,7 @@ impl McpServer {
         Ok(json!({ "taxonomy": taxonomy, "capped": capped }))
     }
 
-    pub async fn mempalace_search(&self, args: &Value) -> Result<Value> {
+    async fn mempalace_search_impl(&self, args: &Value, read_only: bool) -> Result<Value> {
         let query = args["query"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing query"))?;
@@ -1659,36 +1659,63 @@ impl McpServer {
             .get("include_media")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if read_only && include_media {
+            return Err(anyhow!(
+                "include_media is unavailable in read-only explorer search"
+            ));
+        }
         let mut retrieval_options = options;
         if include_media {
             retrieval_options.strategy = SearchStrategy::Vector;
         }
-        let mut results = self
-            .searcher
-            .search_memories_with_options(
-                query,
-                wing.clone(),
-                room.clone(),
-                limit,
-                retrieval_options,
-            )
-            .await?;
+        let mut results = if read_only {
+            self.searcher
+                .search_memories_with_options_readonly(
+                    query,
+                    wing.clone(),
+                    room.clone(),
+                    limit,
+                    retrieval_options,
+                )
+                .await?
+        } else {
+            self.searcher
+                .search_memories_with_options(
+                    query,
+                    wing.clone(),
+                    room.clone(),
+                    limit,
+                    retrieval_options,
+                )
+                .await?
+        };
 
         if let Some(cutoff) = max_distance {
             let mut filtered_count = 0usize;
             if cutoff > 0.0 && strategy == SearchStrategy::Vector {
                 let mut unfiltered_options = comparison_options.clone();
                 unfiltered_options.max_distance = None;
-                let unfiltered = self
-                    .searcher
-                    .search_memories_with_options(
-                        query,
-                        wing.clone(),
-                        room.clone(),
-                        limit,
-                        unfiltered_options,
-                    )
-                    .await?;
+                let unfiltered = if read_only {
+                    self.searcher
+                        .search_memories_with_options_readonly(
+                            query,
+                            wing.clone(),
+                            room.clone(),
+                            limit,
+                            unfiltered_options,
+                        )
+                        .await?
+                } else {
+                    self.searcher
+                        .search_memories_with_options(
+                            query,
+                            wing.clone(),
+                            room.clone(),
+                            limit,
+                            unfiltered_options,
+                        )
+                        .await?
+                };
                 let before_len = unfiltered["results"].as_array().map_or(0, Vec::len);
                 let after_len = results["results"].as_array().map_or(0, Vec::len);
                 filtered_count = before_len.saturating_sub(after_len);
@@ -1722,6 +1749,14 @@ impl McpServer {
         }
 
         Ok(results)
+    }
+
+    pub async fn mempalace_search(&self, args: &Value) -> Result<Value> {
+        self.mempalace_search_impl(args, false).await
+    }
+
+    pub async fn mempalace_search_readonly(&self, args: &Value) -> Result<Value> {
+        self.mempalace_search_impl(args, true).await
     }
 
     pub async fn mempalace_check_duplicate(&self, args: &Value) -> Result<Value> {
@@ -3691,6 +3726,14 @@ impl McpServer {
     }
 
     pub async fn mempalace_diary_read(&self, args: &Value) -> Result<Value> {
+        self.diary_read_impl(args, true).await
+    }
+
+    pub async fn mempalace_diary_read_without_migration(&self, args: &Value) -> Result<Value> {
+        self.diary_read_impl(args, false).await
+    }
+
+    async fn diary_read_impl(&self, args: &Value, migrate_legacy: bool) -> Result<Value> {
         let agent_input = extract_alias_str(args, &["agent_name", "agent"])
             .ok_or_else(|| anyhow!("Missing agent_name (or legacy agent)"))?;
         let last_n = args["last_n"].as_u64().unwrap_or(10).min(100) as usize;
@@ -3700,7 +3743,11 @@ impl McpServer {
         // enforces, or a caller who never learns the tagged form gets an empty
         // result for entries that do exist.
         let agent = tag_via_mcp(agent_input);
-        let entries = diary::read_palace_diary(&self.config, &agent, last_n, wing)?;
+        let entries = if migrate_legacy {
+            diary::read_palace_diary(&self.config, &agent, last_n, wing)?
+        } else {
+            diary::read_palace_diary_without_migration(&self.config, &agent, last_n, wing)?
+        };
         Ok(json!({
             "agent": agent,
             "entries": entries,
