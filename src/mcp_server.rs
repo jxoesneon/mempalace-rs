@@ -2593,22 +2593,39 @@ impl McpServer {
         let mut protected_count = 0usize;
         let mut sample = Vec::new();
         let mut deleted = 0usize;
+        let mut preserve_count = 0usize;
+        let mut index_current_count = 0usize;
+        let mut unknown_count = 0usize;
 
         if dry_run {
             if let Some(conn) = self.open_vectors_db_readonly()? {
-                let mut stmt = conn.prepare(
-                    "SELECT id, wing, room, text_content FROM memories WHERE source_file = ?1 ORDER BY id ASC",
-                )?;
+                let metadata_column = if crate::sync::memories_has_metadata_json(&conn)? {
+                    "metadata_json"
+                } else {
+                    "NULL"
+                };
+                let sql = format!(
+                    "SELECT id, wing, room, text_content, {metadata_column} FROM memories WHERE source_file = ?1 ORDER BY id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![source_file], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, wing, room, content) = row?;
+                    let (id, wing, room, content, metadata_json) = row?;
+                    let retention_class =
+                        crate::retention::retention_class_metadata_json(metadata_json.as_deref());
+                    match retention_class {
+                        crate::retention::PRESERVE => preserve_count += 1,
+                        crate::retention::INDEX_CURRENT => index_current_count += 1,
+                        _ => unknown_count += 1,
+                    }
                     let protected = is_protected_wing(&wing);
                     if protected {
                         protected_count += 1;
@@ -2620,6 +2637,7 @@ impl McpServer {
                             "wing": wing,
                             "room": room,
                             "protected": protected,
+                            "retention_class": retention_class,
                             "content_preview": content_preview(&content)
                         }));
                     }
@@ -2630,9 +2648,15 @@ impl McpServer {
             let store = guard
                 .as_mut()
                 .ok_or_else(|| anyhow!("Vector storage unavailable"))?;
-            let mut stmt = store.db.prepare(
-                "SELECT id, wing, room, text_content FROM memories WHERE source_file = ?1 ORDER BY id ASC",
-            )?;
+            let metadata_column = if crate::sync::memories_has_metadata_json(&store.db)? {
+                "metadata_json"
+            } else {
+                "NULL"
+            };
+            let sql = format!(
+                "SELECT id, wing, room, text_content, {metadata_column} FROM memories WHERE source_file = ?1 ORDER BY id ASC"
+            );
+            let mut stmt = store.db.prepare(&sql)?;
             let rows = stmt
                 .query_map(params![source_file], |r| {
                     Ok((
@@ -2640,12 +2664,20 @@ impl McpServer {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
 
-            for (id, wing, room, content) in rows {
+            for (id, wing, room, content, metadata_json) in rows {
+                let retention_class =
+                    crate::retention::retention_class_metadata_json(metadata_json.as_deref());
+                match retention_class {
+                    crate::retention::PRESERVE => preserve_count += 1,
+                    crate::retention::INDEX_CURRENT => index_current_count += 1,
+                    _ => unknown_count += 1,
+                }
                 let protected = is_protected_wing(&wing);
                 if protected {
                     protected_count += 1;
@@ -2657,6 +2689,7 @@ impl McpServer {
                         "wing": wing,
                         "room": room,
                         "protected": protected,
+                        "retention_class": retention_class,
                         "content_preview": content_preview(&content)
                     }));
                 }
@@ -2704,6 +2737,11 @@ impl McpServer {
             "matched": matched_ids.len(),
             "deleted": deleted,
             "skipped_protected": protected_count,
+            "by_class": {
+                "preserve": preserve_count,
+                "index_current": index_current_count,
+                "unknown": unknown_count
+            },
             "sample": sample,
             "revisions_purged": revisions_purged,
             "revisions_deleted": revisions_purged

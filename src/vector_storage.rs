@@ -172,7 +172,8 @@ impl VectorStorage {
                 valid_to INTEGER,
                 last_accessed INTEGER DEFAULT 0,
                 access_count INTEGER DEFAULT 0,
-                importance_score REAL DEFAULT 5.0
+                importance_score REAL DEFAULT 5.0,
+                metadata_json TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_source_file ON memories (source_file);
              CREATE INDEX IF NOT EXISTS idx_wing_room ON memories (wing, room);
@@ -245,6 +246,7 @@ impl VectorStorage {
             let mut check_stmt = db.prepare("PRAGMA table_info(memories)")?;
             let mut has_accessed = false;
             let mut has_mtime = false;
+            let mut has_metadata_json = false;
             let mut rows = check_stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let name: String = row.get(1)?;
@@ -253,6 +255,9 @@ impl VectorStorage {
                 }
                 if name == "source_mtime" {
                     has_mtime = true;
+                }
+                if name == "metadata_json" {
+                    has_metadata_json = true;
                 }
             }
             if !has_accessed {
@@ -266,6 +271,9 @@ impl VectorStorage {
             }
             if !has_mtime {
                 db.execute_batch("ALTER TABLE memories ADD COLUMN source_mtime REAL;")?;
+            }
+            if !has_metadata_json {
+                db.execute_batch("ALTER TABLE memories ADD COLUMN metadata_json TEXT;")?;
             }
         }
 
@@ -525,6 +533,23 @@ impl VectorStorage {
         source_file: Option<&str>,
         source_mtime: Option<f64>,
     ) -> Result<i64> {
+        self.add_memory_with_metadata(text, wing, room, source_file, source_mtime, None)
+    }
+
+    /// Add one memory with optional upstream-style metadata serialized as JSON.
+    ///
+    /// The metadata column is additive and intentionally schemaless. Retention
+    /// classification reads it without coupling the storage engine to any one
+    /// producer's metadata shape.
+    pub fn add_memory_with_metadata(
+        &mut self,
+        text: &str,
+        wing: &str,
+        room: &str,
+        source_file: Option<&str>,
+        source_mtime: Option<f64>,
+        metadata_json: Option<&str>,
+    ) -> Result<i64> {
         // Round 5 Fix: Enforce Quota in single-add path
         if self.memory_count()? >= MAX_TOTAL_MEMORIES {
             return Err(anyhow!(
@@ -537,9 +562,18 @@ impl VectorStorage {
         let valid_from = now_unix();
 
         self.db.execute(
-            "INSERT INTO memories (text_content, wing, room, source_file, source_mtime, valid_from, last_accessed, access_count, importance_score)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 5.0)",
-            params![text, wing, room, source_file, source_mtime, valid_from, valid_from],
+            "INSERT INTO memories (text_content, wing, room, source_file, source_mtime, valid_from, last_accessed, access_count, importance_score, metadata_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 5.0, ?8)",
+            params![
+                text,
+                wing,
+                room,
+                source_file,
+                source_mtime,
+                valid_from,
+                valid_from,
+                metadata_json
+            ],
         )?;
 
         let row_id = self.db.last_insert_rowid();
@@ -547,6 +581,35 @@ impl VectorStorage {
         self.upsert_vector(row_id as u64, &vector)?;
 
         Ok(row_id)
+    }
+
+    /// Return the raw metadata JSON stored for a memory, if present.
+    pub fn memory_metadata_json(&self, id: i64) -> Result<Option<String>> {
+        let value = self
+            .db
+            .query_row(
+                "SELECT metadata_json FROM memories WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(value.flatten())
+    }
+
+    /// Attach or replace metadata for an existing memory.
+    pub fn set_memory_metadata(&self, id: i64, metadata_json: Option<&str>) -> Result<()> {
+        self.db.execute(
+            "UPDATE memories SET metadata_json = ?1 WHERE id = ?2",
+            params![metadata_json, id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether retention metadata marks this memory as user-authored/preserved.
+    pub fn is_memory_preserved(&self, id: i64) -> Result<bool> {
+        Ok(crate::retention::is_preserved_metadata_json(
+            self.memory_metadata_json(id)?.as_deref(),
+        ))
     }
 
     pub fn get_source_mtime(&self, source_file: &str) -> Result<Option<f64>> {
@@ -1329,6 +1392,27 @@ impl VectorStorage {
         source_files: Vec<Option<String>>,
         source_mtimes: Vec<Option<f64>>,
     ) -> Result<Vec<i64>> {
+        self.add_memories_batch_with_metadata(
+            texts,
+            wings,
+            rooms,
+            source_files,
+            source_mtimes,
+            None,
+        )
+    }
+
+    /// Batch-add memories with optional serialized metadata for each row.
+    pub fn add_memories_batch_with_metadata(
+        &mut self,
+        texts: Vec<String>,
+        wings: Vec<String>,
+        rooms: Vec<String>,
+        source_files: Vec<Option<String>>,
+        source_mtimes: Vec<Option<f64>>,
+        metadata_jsons: Option<Vec<Option<String>>>,
+    ) -> Result<Vec<i64>> {
+        let metadata_jsons = metadata_jsons.unwrap_or_else(|| vec![None; texts.len()]);
         let n = texts.len();
         if n == 0 {
             return Ok(vec![]);
@@ -1346,6 +1430,7 @@ impl VectorStorage {
             || n != rooms.len()
             || n != source_files.len()
             || n != source_mtimes.len()
+            || n != metadata_jsons.len()
         {
             return Err(anyhow!("Batch input lengths do not match"));
         }
@@ -1360,8 +1445,8 @@ impl VectorStorage {
         let tx = self.db.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO memories (text_content, wing, room, source_file, source_mtime, valid_from, last_accessed, access_count, importance_score)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 5.0)",
+                "INSERT INTO memories (text_content, wing, room, source_file, source_mtime, valid_from, last_accessed, access_count, importance_score, metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 5.0, ?8)",
             )?;
 
             for i in 0..n {
@@ -1372,7 +1457,8 @@ impl VectorStorage {
                     source_files[i],
                     source_mtimes[i],
                     valid_from,
-                    valid_from
+                    valid_from,
+                    metadata_jsons[i]
                 ])?;
                 ids.push(tx.last_insert_rowid());
             }
