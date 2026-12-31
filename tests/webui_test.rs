@@ -476,7 +476,7 @@ async fn webui_tunnels_derive_passive_bridge_rooms() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let config = test_config(&tempdir);
     seed_passive_bridge_room(&config);
-    let handle = start_test_server(config, true).await;
+    let handle = start_test_server(config.clone(), true).await;
     let base = format!("http://{}", handle.addr);
     let client = reqwest::Client::new();
 
@@ -512,6 +512,45 @@ async fn webui_tunnels_derive_passive_bridge_rooms() {
         .expect("explicit tunnels json");
     assert_eq!(explicit_payload["ok"], true);
     assert_eq!(explicit_payload["data"]["total"], 0);
+
+    let conn = Connection::open(config.vectors_db_path()).expect("open vectors db");
+    conn.execute(
+        "INSERT INTO memories (text_content, wing, room, source_file, valid_from, importance_score)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            "post-start traversal probe",
+            "alpha",
+            "post_start",
+            "alpha/post_start.md",
+            1_700_000_000i64,
+            5.0f64,
+        ],
+    )
+    .expect("insert post-start room");
+    drop(conn);
+
+    let traversal = client
+        .post(format!("{base}/api/tunnels"))
+        .bearer_auth("webui-test-token")
+        .json(&json!({"start_room":"shared","max_hops":1}))
+        .send()
+        .await
+        .expect("traversal response");
+    let traversal_payload: Value = traversal.json().await.expect("traversal json");
+    assert_eq!(traversal_payload["ok"], true);
+    assert!(traversal_payload["data"].is_array());
+    assert_eq!(traversal_payload["data"][0]["room"], "shared");
+    assert_eq!(traversal_payload["data"][0]["hop"], 0);
+    assert!(
+        traversal_payload["data"]
+            .as_array()
+            .expect("traversal rows")
+            .iter()
+            .any(|row| row["room"] == "post_start"
+                && row["hop"] == 1
+                && row["connected_via"] == json!(["alpha"])),
+        "fresh post-start room missing from traversal: {traversal_payload}"
+    );
 
     handle.shutdown().await;
 }

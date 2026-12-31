@@ -785,14 +785,23 @@ struct PassiveRoomAggregate {
     count: u64,
 }
 
-fn passive_tunnels_readonly(state: &ServeState, wing_a: &str, wing_b: &str) -> Result<Vec<Value>> {
+fn palace_room_aggregates_readonly(
+    state: &ServeState,
+) -> Result<BTreeMap<String, PassiveRoomAggregate>> {
+    let mut rooms = BTreeMap::<String, PassiveRoomAggregate>::new();
     let Some(conn) = open_vectors_readonly(state)? else {
-        return Ok(Vec::new());
+        return Ok(rooms);
     };
     if !table_exists(&conn, "memories") {
-        return Ok(Vec::new());
+        return Ok(rooms);
     }
-    let mut stmt = conn.prepare("SELECT wing, room, metadata_json, valid_from FROM memories")?;
+    let metadata_column = if crate::sync::memories_has_metadata_json(&conn)? {
+        "metadata_json"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT wing, room, {metadata_column}, valid_from FROM memories");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -801,7 +810,6 @@ fn passive_tunnels_readonly(state: &ServeState, wing_a: &str, wing_b: &str) -> R
             row.get::<_, i64>(3)?,
         ))
     })?;
-    let mut rooms = BTreeMap::<String, PassiveRoomAggregate>::new();
     for row in rows {
         let (wing, room, metadata_json, valid_from) = row?;
         if wing.is_empty() || room.is_empty() {
@@ -838,6 +846,11 @@ fn passive_tunnels_readonly(state: &ServeState, wing_a: &str, wing_b: &str) -> R
             aggregate.dates.insert(date);
         }
     }
+    Ok(rooms)
+}
+
+fn passive_tunnels_readonly(state: &ServeState, wing_a: &str, wing_b: &str) -> Result<Vec<Value>> {
+    let rooms = palace_room_aggregates_readonly(state)?;
     let wanted_a = normalized_wing_lookup(wing_a);
     let wanted_b = normalized_wing_lookup(wing_b);
     let mut tunnels = Vec::new();
@@ -875,6 +888,105 @@ fn passive_tunnels_readonly(state: &ServeState, wing_a: &str, wing_b: &str) -> R
     });
     tunnels.truncate(50);
     Ok(tunnels)
+}
+
+fn fuzzy_room_matches(query: &str, nodes: &BTreeMap<String, PassiveRoomAggregate>) -> Vec<String> {
+    let query_lower = query.to_lowercase();
+    let mut scored = Vec::new();
+    for room in nodes.keys() {
+        if query_lower.is_empty() {
+            break;
+        }
+        if room.contains(&query_lower) || query_lower.contains(room) {
+            scored.push((2u8, room.clone()));
+        } else if query_lower
+            .split('-')
+            .filter(|word| !word.is_empty())
+            .any(|word| room.contains(word))
+        {
+            scored.push((1u8, room.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().take(5).map(|(_, room)| room).collect()
+}
+
+fn traverse_palace_readonly(
+    state: &ServeState,
+    start_room: &str,
+    max_hops: usize,
+) -> Result<Value> {
+    let nodes = palace_room_aggregates_readonly(state)?;
+    let Some(start) = nodes.get(start_room) else {
+        return Ok(json!({
+            "error": format!("Room '{start_room}' not found"),
+            "suggestions": fuzzy_room_matches(&start_room.to_lowercase(), &nodes),
+        }));
+    };
+
+    let room_result = |room: &str,
+                       data: &PassiveRoomAggregate,
+                       hop: usize,
+                       connected_via: Option<Vec<String>>| {
+        let mut item = json!({
+            "room": room,
+            "wings": data.wings.iter().cloned().collect::<Vec<_>>(),
+            "halls": data.halls.iter().cloned().collect::<Vec<_>>(),
+            "count": data.count,
+            "hop": hop,
+        });
+        if let Some(connected_via) = connected_via {
+            item["connected_via"] = json!(connected_via);
+        }
+        item
+    };
+
+    let mut visited = HashSet::from([start_room.to_string()]);
+    let mut frontier = std::collections::VecDeque::from([(start_room.to_string(), 0usize)]);
+    let mut results = vec![room_result(start_room, start, 0, None)];
+
+    while let Some((current_room, depth)) = frontier.pop_front() {
+        if depth >= max_hops {
+            continue;
+        }
+        let Some(current) = nodes.get(&current_room) else {
+            continue;
+        };
+        for (room, data) in &nodes {
+            if visited.contains(room) {
+                continue;
+            }
+            let shared_wings = current
+                .wings
+                .intersection(&data.wings)
+                .cloned()
+                .collect::<Vec<_>>();
+            if shared_wings.is_empty() {
+                continue;
+            }
+            visited.insert(room.clone());
+            let hop = depth + 1;
+            results.push(room_result(room, data, hop, Some(shared_wings)));
+            if hop < max_hops {
+                frontier.push_back((room.clone(), hop));
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        let ah = a["hop"].as_u64().unwrap_or(0);
+        let bh = b["hop"].as_u64().unwrap_or(0);
+        let ac = a["count"].as_u64().unwrap_or(0);
+        let bc = b["count"].as_u64().unwrap_or(0);
+        ah.cmp(&bh).then(bc.cmp(&ac)).then(
+            a["room"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["room"].as_str().unwrap_or("")),
+        )
+    });
+    results.truncate(50);
+    Ok(Value::Array(results))
 }
 
 async fn overview_data(state: &ServeState, input: &Value) -> Result<Value> {
@@ -1170,10 +1282,7 @@ async fn drawer_data(state: &ServeState, input: &Value) -> Result<Value> {
 async fn tunnels_data(state: &ServeState, input: &Value) -> Result<Value> {
     if let Some(start_room) = text_arg(input, &["start_room"]) {
         let max_hops = usize_arg(input, "max_hops", 2, 1, 5);
-        return state
-            .full_mcp
-            .mempalace_traverse_graph(&json!({"start_room": start_room, "max_hops": max_hops}))
-            .await;
+        return traverse_palace_readonly(state, &start_room, max_hops);
     }
     let limit = usize_arg(input, "limit", 60, 1, 200);
     let mut tunnels = if let (Some(wing_a), Some(wing_b)) =
