@@ -411,12 +411,34 @@ fn write_chunks(
         .map(|(idx, _)| Some(diary_source(&agent, &topic, &entry_id, idx, &timestamp)))
         .collect::<Vec<_>>();
     let count = chunks.len();
-    let memory_ids = vs.add_memories_batch(
+    let date = timestamp.get(..10).unwrap_or_default().to_string();
+    let metadata_jsons = (0..count)
+        .map(|chunk_index| {
+            let mut metadata = serde_json::json!({
+                "wing": wing.clone(),
+                "room": "diary",
+                "hall": "hall_diary",
+                "topic": topic.clone(),
+                "type": "diary_entry",
+                "agent": agent.clone(),
+                "filed_at": timestamp.clone(),
+                "date": date.clone(),
+                "chunk_index": chunk_index,
+            });
+            if count > 1 {
+                metadata["parent_entry_id"] = serde_json::Value::String(entry_id.clone());
+                metadata["parent_drawer_id"] = serde_json::Value::String(entry_id.clone());
+            }
+            Some(metadata.to_string())
+        })
+        .collect::<Vec<_>>();
+    let memory_ids = vs.add_memories_batch_with_metadata(
         chunks.clone(),
         vec![wing.clone(); count],
         vec!["diary".to_string(); count],
         sources,
         vec![None; count],
+        Some(metadata_jsons),
     )?;
     vs.save_index(config.vectors_index_path())?;
     Ok(PalaceDiaryWrite {
