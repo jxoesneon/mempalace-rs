@@ -28,6 +28,7 @@ ENV HOME=/root
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY benches ./benches
 COPY scripts ./scripts
+COPY assets ./assets
 COPY src ./src
 
 RUN cargo build --release --locked \
