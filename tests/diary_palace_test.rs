@@ -2,6 +2,8 @@ use mempalace_rs::compress::{compress_drawers, CompressOptions};
 use mempalace_rs::config::MempalaceConfig;
 use mempalace_rs::diary::{self, Diary};
 use mempalace_rs::searcher::Searcher;
+use mempalace_rs::sync::{prune_orphans, OrphanSyncOptions};
+use rusqlite::{params, Connection};
 use std::fs;
 
 fn test_config(root: &std::path::Path) -> MempalaceConfig {
@@ -102,6 +104,69 @@ async fn palace_diary_chunks_oversized_entries_without_losing_verbatim_text() {
             .any(|hit| { hit["wing"] == "project_wing" && hit["room"] == "diary" }),
         "chunked diary entry is not wing-scoped searchable: {hits}"
     );
+}
+
+#[test]
+fn palace_diary_rows_stamp_preserved_metadata_and_survive_scoped_orphan_prune() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = test_config(temp.path());
+    fs::create_dir_all(&config.config_dir).unwrap();
+
+    let write = diary::write_palace_diary(
+        &config,
+        "retention-agent",
+        "diary retention sentinel memory",
+        "checkpoint",
+        Some("diary_retention_wing"),
+    )
+    .unwrap();
+    assert!(!write.memory_ids.is_empty());
+
+    let conn = Connection::open(config.vectors_db_path()).unwrap();
+    for id in &write.memory_ids {
+        let metadata_json: Option<String> = conn
+            .query_row(
+                "SELECT metadata_json FROM memories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let metadata_json = metadata_json.expect("diary row must stamp metadata_json");
+        let metadata: serde_json::Value = serde_json::from_str(&metadata_json).unwrap();
+        assert_eq!(metadata["type"], "diary_entry");
+        assert_eq!(metadata["hall"], "hall_diary");
+        assert_eq!(metadata["agent"], "retention-agent");
+        assert!(mempalace_rs::retention::is_preserved_metadata_json(Some(
+            &metadata_json
+        )));
+    }
+    drop(conn);
+
+    let report = prune_orphans(
+        config.vectors_db_path(),
+        None,
+        &OrphanSyncOptions {
+            wing: Some(write.wing.clone()),
+            roots: Vec::new(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.preserved, write.chunks);
+    assert_eq!(report.deleted, 0);
+    assert!(report.orphans.is_empty());
+
+    let conn = Connection::open(config.vectors_db_path()).unwrap();
+    for id in &write.memory_ids {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "diary row {id} was pruned despite preservation");
+    }
 }
 
 #[test]

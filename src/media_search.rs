@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::media::MediaEmbedder;
 use crate::media_ingest::{MediaIndex, StoredMediaAsset};
+use crate::query_sanitizer::sanitize_query;
 use crate::searcher::SearchOptions;
 use crate::vector_backend::{open_usearch_index, VectorBackend};
 
@@ -383,6 +384,14 @@ pub fn search_with_media(request: MediaSearchRequest<'_>) -> Result<Value> {
     if !(1..=100).contains(&request.n_results) {
         return Err(anyhow!("n_results must be an integer between 1 and 100"));
     }
+    let sanitized_fallback;
+    let media_query = if let Some(query) = request.text_results.get("query").and_then(Value::as_str)
+    {
+        query
+    } else {
+        sanitized_fallback = sanitize_query(request.query).clean_query;
+        sanitized_fallback.as_str()
+    };
     let filters = request.options.parsed_filters()?;
     let source_file = filters.source_file.as_deref();
     let date_active = filters.since_epoch.is_some() || filters.before_epoch.is_some();
@@ -413,7 +422,7 @@ pub fn search_with_media(request: MediaSearchRequest<'_>) -> Result<Value> {
         if let Some(index) = request.index {
             let (media, row_count, media_degradation) = media_candidates(MediaCandidateInput {
                 index,
-                query: request.query,
+                query: media_query,
                 embedder: request.embedder,
                 query_task: request.query_task,
                 wing: request.wing,
