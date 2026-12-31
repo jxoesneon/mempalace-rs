@@ -1,8 +1,14 @@
+use axum::{routing::post, Json, Router};
 use mempalace_rs::config::MempalaceConfig;
-use mempalace_rs::project_config::{
-    find_project_config, resolve_for_project, resolve_project_config, PROJECT_CONFIG_PRECEDENCE,
+use mempalace_rs::miner::{
+    chunk_text_with_config, detect_room_with_rooms, mine_project_with_options, ProjectMineOptions,
 };
+use mempalace_rs::project_config::{find_project_config, resolve_project_config};
+use mempalace_rs::storage::Storage;
 use mempalace_rs::write_routing::WriteRoutingPolicy;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 fn env_lock() -> &'static Mutex<()> {
@@ -213,39 +219,8 @@ fn env_override_matrix_precedence_is_deterministic() {
 }
 
 #[test]
-fn project_config_overrides_env_and_global_without_leaking_to_sibling() {
-    let _lock = env_lock().lock().unwrap();
-    let _guard = EnvGuard::capture(ENV_NAMES);
-    clear_env();
-    assert_eq!(
-        PROJECT_CONFIG_PRECEDENCE,
-        "project > env > global > default"
-    );
-
+fn project_config_resolution_is_miner_owned_and_sibling_independent() {
     let temp = tempfile::tempdir().unwrap();
-    let config_dir = temp.path().join("config");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("config.json"),
-        r#"{
-            "chunk_size": 700,
-            "search_results": 8,
-            "max_chunks_per_file": 50,
-            "default_wing": "global_wing",
-            "hybrid_rank_vector_weight": 0.55,
-            "entity_languages": ["en"]
-        }"#,
-    )
-    .unwrap();
-    std::env::set_var("MEMPALACE_CHUNK_SIZE", "900");
-    std::env::set_var("MEMPALACE_SEARCH_RESULTS", "12");
-    std::env::set_var("MEMPALACE_ENTITY_LANGUAGES", "es");
-
-    let global = MempalaceConfig::new(Some(config_dir));
-    assert_eq!(global.chunk_size, 900);
-    assert_eq!(global.search_results, 12);
-    assert_eq!(global.entity_languages, vec!["es"]);
-
     let project = temp.path().join("project-alpha");
     let sibling = temp.path().join("project-beta");
     std::fs::create_dir_all(&project).unwrap();
@@ -268,30 +243,51 @@ rooms:
     )
     .unwrap();
 
-    let resolved = resolve_project_config(&project, &global).unwrap();
+    let resolved = resolve_project_config(&project).unwrap();
     assert!(resolved.has_project_config());
     assert_eq!(resolved.wing(), Some("project_alpha"));
-    assert_eq!(resolved.config.default_wing, "project_alpha");
-    assert_eq!(resolved.config.chunk_size, 1200);
-    assert_eq!(resolved.config.search_results, 21);
-    assert_eq!(resolved.config.max_chunks_per_file, 12);
-    assert!((resolved.config.hybrid_vector_weight - 0.9).abs() < f32::EPSILON);
-    assert_eq!(resolved.config.entity_languages, vec!["fr", "en"]);
+    assert_eq!(resolved.effective_wing(), "project_alpha");
     assert_eq!(resolved.project.exclude_patterns, vec!["secret/"]);
     assert_eq!(resolved.project.rooms[0].name, "general");
-    assert!(resolved
-        .applied_overrides
-        .contains(&"chunk_size".to_string()));
+    assert_eq!(resolved.rooms_or_default()[0].keywords, vec!["notes"]);
 
-    let sibling_resolution = resolve_project_config(&sibling, &global).unwrap();
+    let sibling_resolution = resolve_project_config(&sibling).unwrap();
     assert!(!sibling_resolution.has_project_config());
-    assert_eq!(sibling_resolution.config.default_wing, global.default_wing);
-    assert_eq!(sibling_resolution.config.chunk_size, 900);
-    assert_eq!(sibling_resolution.config.search_results, 12);
-    assert_eq!(sibling_resolution.config.entity_languages, vec!["es"]);
+    assert_eq!(sibling_resolution.effective_wing(), "project_beta");
+    assert_eq!(sibling_resolution.rooms_or_default()[0].name, "general");
+}
 
-    let wrapper = resolve_for_project(&global, &project).unwrap();
-    assert_eq!(wrapper.config.chunk_size, 1200);
+#[test]
+fn project_config_sanitizes_cloned_wing_and_room_names_before_routing() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("fallback-project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("mempalace.yaml"),
+        r#"wing: ../Unsafe Wing
+rooms:
+  - name: Backend/API
+    keywords: [rust]
+  - name: ///
+"#,
+    )
+    .unwrap();
+
+    let resolved = resolve_project_config(&project).unwrap();
+    assert_eq!(resolved.effective_wing(), "unsafe_wing");
+    let rooms = resolved.rooms_or_default();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].name, "backend-api");
+    assert_eq!(rooms[0].match_name.as_deref(), Some("Backend/API"));
+    assert_eq!(
+        detect_room_with_rooms(
+            &project.join("backend").join("notes.txt"),
+            "no keyword match",
+            &rooms,
+            &project,
+        ),
+        "backend-api"
+    );
 }
 
 #[test]
@@ -310,4 +306,195 @@ fn project_config_filename_resolution_matches_upstream_order() {
         find_project_config(project).unwrap().file_name().unwrap(),
         "mempalace.yaml"
     );
+}
+
+async fn mock_embeddings(Json(payload): Json<Value>) -> Json<Value> {
+    let input_count = payload
+        .get("input")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let data: Vec<Value> = (0..input_count)
+        .map(|index| {
+            json!({
+                "object": "embedding",
+                "index": index,
+                "embedding": [1.0, 0.0, 0.0, 0.0]
+            })
+        })
+        .collect();
+    Json(json!({
+        "object": "list",
+        "data": data,
+        "model": "mock-embedding"
+    }))
+}
+
+async fn start_mock_embedding_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/embeddings", post(mock_embeddings));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}/v1")
+}
+
+fn mining_config(root: &Path, base_url: &str) -> MempalaceConfig {
+    let mut config = MempalaceConfig::new(Some(root.join("config")));
+    config.palace_path = root.join("palace").to_string_lossy().into_owned();
+    config.vector_backend = "sqlite_exact".into();
+    config.embedding_model = "openai-compat".into();
+    config.embedding_api_url = Some(base_url.into());
+    config.embedding_api_key = None;
+    config.embedding_api_model = Some("mock-embedding".into());
+    config.embedding_dimensions = 4;
+    config.embedding_batch_size = 16;
+    config.embedding_timeout_seconds = 5;
+    config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_mining_loads_legacy_project_config_and_routes_files_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = start_mock_embedding_server().await;
+    let config = mining_config(temp.path(), &base_url);
+    let project = temp.path().join("project-alpha");
+    let backend = project.join("backend");
+    let secret = project.join("secret");
+    std::fs::create_dir_all(&backend).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(
+        project.join("mempal.yaml"),
+        r#"wing: alpha_wing
+rooms:
+  - name: backend
+    description: Backend source
+    keywords: [rust]
+exclude_patterns:
+  - secret/
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        backend.join("notes.txt"),
+        "Rust backend notes routed by project config. ".repeat(8),
+    )
+    .unwrap();
+    std::fs::write(
+        secret.join("hidden.txt"),
+        "This excluded secret note must never reach the palace. ".repeat(8),
+    )
+    .unwrap();
+
+    let storage = Storage::open_for_config(&config).unwrap();
+    let report = mine_project_with_options(
+        project.to_str().unwrap(),
+        &storage,
+        &config,
+        ProjectMineOptions {
+            use_project_scanner: false,
+            write_routing_policy: Some(WriteRoutingPolicy::Direct),
+            ..ProjectMineOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.wing, "alpha_wing");
+    assert_eq!(report.files_scanned, 1);
+    assert!(report.drawers_filed > 0);
+
+    let conn = Connection::open(config.vectors_db_path()).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT wing, room, source_file FROM memories")
+        .unwrap();
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows
+        .iter()
+        .all(|(wing, room, _)| wing == "alpha_wing" && room == "backend"));
+    assert!(rows
+        .iter()
+        .any(|(_, _, source)| source.ends_with("notes.txt")));
+    assert!(!rows
+        .iter()
+        .any(|(_, _, source)| source.contains("hidden.txt")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operational_keys_in_project_yaml_do_not_override_env_or_global_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.json"),
+        r#"{"chunk_size": 700, "vector_backend": "sqlite_exact"}"#,
+    )
+    .unwrap();
+
+    let base_url = start_mock_embedding_server().await;
+    let config = {
+        let _lock = env_lock().lock().unwrap();
+        let _guard = EnvGuard::capture(ENV_NAMES);
+        clear_env();
+        std::env::set_var("MEMPALACE_CHUNK_SIZE", "120");
+        let config = mining_config(temp.path(), &base_url);
+        assert_eq!(config.chunk_size, 120);
+        config
+    };
+
+    let project = temp.path().join("project-negative");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("mempalace.yaml"),
+        r#"wing: negative_wing
+chunk_size: 24
+chunk_overlap: 20
+min_chunk_size: 5000
+max_chunks_per_file: 1
+rooms: []
+"#,
+    )
+    .unwrap();
+    let content = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(9);
+    std::fs::write(project.join("notes.txt"), &content).unwrap();
+
+    let (expected_size, expected_overlap) = config.validate_chunk_config();
+    let expected_chunks = chunk_text_with_config(&content, expected_size, expected_overlap, 50)
+        .unwrap()
+        .len();
+    assert!(expected_chunks > 1);
+
+    let storage = Storage::open_for_config(&config).unwrap();
+    let report = mine_project_with_options(
+        project.to_str().unwrap(),
+        &storage,
+        &config,
+        ProjectMineOptions {
+            use_project_scanner: false,
+            write_routing_policy: Some(WriteRoutingPolicy::Direct),
+            ..ProjectMineOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.wing, "negative_wing");
+    assert_eq!(report.drawers_filed, expected_chunks);
+    let count: i64 = Connection::open(config.vectors_db_path())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count as usize, expected_chunks);
 }
