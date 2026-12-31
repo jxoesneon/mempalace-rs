@@ -410,6 +410,8 @@ enum Commands {
         token: Option<String>,
         #[arg(long, help = "Reject mutating MCP tools with a read-only refusal")]
         read_only: bool,
+        #[arg(long, help = "Serve the embedded read-only palace explorer web UI")]
+        ui: bool,
         #[arg(long, help = "TLS certificate PEM path")]
         tls_cert: Option<PathBuf>,
         #[arg(long, help = "TLS private key PEM path")]
@@ -3654,13 +3656,15 @@ async fn run_app(cli: Cli) -> Result<()> {
             port,
             token,
             read_only,
+            ui,
             tls_cert,
             tls_key,
             tls_self_signed,
         } => {
             let mut serve_config = mempalace_rs::serve::ServeConfig::new(config.clone())
                 .with_bind(host, port)
-                .read_only(read_only);
+                .read_only(read_only)
+                .with_ui(ui);
             serve_config.token = token;
             serve_config.tls_cert = tls_cert;
             serve_config.tls_key = tls_key;
