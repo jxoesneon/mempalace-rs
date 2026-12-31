@@ -130,7 +130,7 @@ fn json_nesting_within_bounds(input: &str, max_depth: usize) -> bool {
                 escaped = false;
             } else if byte == 92 {
                 escaped = true;
-            } else if byte == 92 {
+            } else if byte == b'"' {
                 in_string = false;
             }
             continue;
