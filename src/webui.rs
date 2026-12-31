@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +20,9 @@ const APP_JS: &str = include_str!("../assets/webui/app.js");
 const STYLES_CSS: &str = include_str!("../assets/webui/styles.css");
 const LOGO_SVG: &str = include_str!("../assets/webui/logo.svg");
 const UI_COOKIE: &str = "mempalace_ui_token";
+const UI_LOGIN_MAX_BODY_BYTES: usize = 4 * 1024;
+const UI_API_MAX_BODY_BYTES: usize = 256 * 1024;
+const UI_JSON_MAX_DEPTH: usize = 32;
 
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MemPalace Explorer Login</title>
@@ -117,6 +120,46 @@ async fn login_page(State(state): State<Arc<ServeState>>, headers: HeaderMap) ->
     static_response(LOGIN_HTML, "text/html; charset=utf-8")
 }
 
+fn json_nesting_within_bounds(input: &str, max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in input.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == 92 {
+                escaped = true;
+            } else if byte == 92 {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
+fn bounded_json_value(body: &str, max_bytes: usize) -> Result<Value> {
+    if body.len() > max_bytes {
+        return Err(anyhow!("json body exceeds {max_bytes} bytes"));
+    }
+    if !json_nesting_within_bounds(body, UI_JSON_MAX_DEPTH) {
+        return Err(anyhow!("json nesting exceeds {UI_JSON_MAX_DEPTH} levels"));
+    }
+    Ok(serde_json::from_str(body)?)
+}
+
 async fn create_session(
     State(state): State<Arc<ServeState>>,
     headers: HeaderMap,
@@ -125,7 +168,9 @@ async fn create_session(
     if request_rejected(&state, &headers) {
         return forbidden();
     }
-    let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let Ok(payload) = bounded_json_value(&body, UI_LOGIN_MAX_BODY_BYTES) else {
+        return unauthorized();
+    };
     let presented = payload.get("token").and_then(Value::as_str).unwrap_or("");
     if !constant_time_token_eq(presented, state.token.as_str()) {
         return unauthorized();
@@ -942,8 +987,11 @@ macro_rules! api_pair {
             if let Some(response) = ui_guard(&state, &headers) {
                 return response;
             }
-            let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
             let start = Instant::now();
+            let payload = match bounded_json_value(&body, UI_API_MAX_BODY_BYTES) {
+                Ok(payload) => payload,
+                Err(err) => return envelope(start, Err(err)),
+            };
             envelope(start, $data_fn(&state, &input_object(payload)).await)
         }
     };
