@@ -22,7 +22,6 @@ const LOGO_SVG: &str = include_str!("../assets/webui/logo.svg");
 const UI_COOKIE: &str = "mempalace_ui_token";
 const UI_LOGIN_MAX_BODY_BYTES: usize = 4 * 1024;
 const UI_API_MAX_BODY_BYTES: usize = 256 * 1024;
-const UI_JSON_MAX_DEPTH: usize = 32;
 
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MemPalace Explorer Login</title>
@@ -120,44 +119,252 @@ async fn login_page(State(state): State<Arc<ServeState>>, headers: HeaderMap) ->
     static_response(LOGIN_HTML, "text/html; charset=utf-8")
 }
 
-fn json_nesting_within_bounds(input: &str, max_depth: usize) -> bool {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for byte in input.bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == 92 {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > max_depth {
-                    return false;
-                }
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
+struct StrictJsonParser<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StrictJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input: input.as_bytes(),
+            pos: 0,
         }
     }
-    true
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.pos).copied()
+    }
+
+    fn consume_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<()> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(anyhow!("invalid json near byte {}", self.pos + 1))
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32> {
+        if self.pos + 4 > self.input.len() {
+            return Err(anyhow!("truncated unicode escape"));
+        }
+        let mut value = 0u32;
+        for index in self.pos..self.pos + 4 {
+            let digit = match self.input[index] {
+                b'0'..=b'9' => u32::from(self.input[index] - b'0'),
+                b'a'..=b'f' => u32::from(self.input[index] - b'a' + 10),
+                b'A'..=b'F' => u32::from(self.input[index] - b'A' + 10),
+                _ => return Err(anyhow!("invalid unicode escape")),
+            };
+            value = value * 16 + digit;
+        }
+        self.pos += 4;
+        Ok(value)
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char> {
+        let first = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&first) {
+            if self.peek() != Some(b'\\') {
+                return Err(anyhow!("unpaired unicode surrogate"));
+            }
+            self.pos += 1;
+            self.expect(b'u')?;
+            let second = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&second) {
+                return Err(anyhow!("unpaired unicode surrogate"));
+            }
+            let scalar = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            char::from_u32(scalar).ok_or_else(|| anyhow!("invalid unicode scalar"))
+        } else if (0xDC00..=0xDFFF).contains(&first) {
+            Err(anyhow!("unpaired unicode surrogate"))
+        } else {
+            char::from_u32(first).ok_or_else(|| anyhow!("invalid unicode scalar"))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String> {
+        self.expect(b'"')?;
+        let mut output = String::new();
+        let mut chunk_start = self.pos;
+        while self.pos < self.input.len() {
+            match self.input[self.pos] {
+                b'"' => {
+                    let chunk = std::str::from_utf8(&self.input[chunk_start..self.pos])
+                        .map_err(|_| anyhow!("invalid utf-8 string"))?;
+                    output.push_str(chunk);
+                    self.pos += 1;
+                    return Ok(output);
+                }
+                b'\\' => {
+                    let chunk = std::str::from_utf8(&self.input[chunk_start..self.pos])
+                        .map_err(|_| anyhow!("invalid utf-8 string"))?;
+                    output.push_str(chunk);
+                    self.pos += 1;
+                    let escaped = self
+                        .peek()
+                        .ok_or_else(|| anyhow!("truncated string escape"))?;
+                    self.pos += 1;
+                    match escaped {
+                        b'"' => output.push('"'),
+                        b'\\' => output.push('\\'),
+                        b'/' => output.push('/'),
+                        b'b' => output.push('\u{0008}'),
+                        b'f' => output.push('\u{000c}'),
+                        b'n' => output.push('\n'),
+                        b'r' => output.push('\r'),
+                        b't' => output.push('\t'),
+                        b'u' => output.push(self.parse_unicode_escape()?),
+                        _ => return Err(anyhow!("invalid string escape")),
+                    }
+                    chunk_start = self.pos;
+                }
+                0x00..=0x1f => return Err(anyhow!("unescaped control character in string")),
+                _ => self.pos += 1,
+            }
+        }
+        Err(anyhow!("unterminated string"))
+    }
+
+    fn parse_number(&mut self) -> Result<Value> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(anyhow!("invalid number")),
+        }
+        let mut floating = false;
+        if self.peek() == Some(b'.') {
+            floating = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(anyhow!("invalid number fraction"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            floating = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(anyhow!("invalid number exponent"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let raw = std::str::from_utf8(&self.input[start..self.pos])
+            .map_err(|_| anyhow!("invalid number"))?;
+        if !floating {
+            if raw.starts_with('-') {
+                if let Ok(number) = raw.parse::<i64>() {
+                    return Ok(Value::Number(number.into()));
+                }
+            } else if let Ok(number) = raw.parse::<u64>() {
+                return Ok(Value::Number(number.into()));
+            }
+        }
+        let number = raw
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .ok_or_else(|| anyhow!("json number out of range"))?;
+        Ok(Value::Number(number))
+    }
+
+    fn parse_literal(&mut self, literal: &'static str, value: Value) -> Result<Value> {
+        if self.input[self.pos..].starts_with(literal.as_bytes()) {
+            self.pos += literal.len();
+            Ok(value)
+        } else {
+            Err(anyhow!("invalid json literal"))
+        }
+    }
+
+    fn parse_scalar(&mut self) -> Result<Value> {
+        self.consume_ws();
+        match self.peek() {
+            Some(b'"') => Ok(Value::String(self.parse_string()?)),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(b't') => self.parse_literal("true", Value::Bool(true)),
+            Some(b'f') => self.parse_literal("false", Value::Bool(false)),
+            Some(b'n') => self.parse_literal("null", Value::Null),
+            Some(b'{' | b'[') => Err(anyhow!(
+                "nested json objects and arrays are not accepted in explorer filters"
+            )),
+            _ => Err(anyhow!("invalid json value")),
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Value> {
+        self.expect(b'{')?;
+        let mut object = serde_json::Map::new();
+        self.consume_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Value::Object(object));
+        }
+        loop {
+            self.consume_ws();
+            if self.peek() != Some(b'"') {
+                return Err(anyhow!("json object keys must be strings"));
+            }
+            let key = self.parse_string()?;
+            self.consume_ws();
+            self.expect(b':')?;
+            let value = self.parse_scalar()?;
+            object.insert(key, value);
+            self.consume_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Value::Object(object));
+                }
+                _ => return Err(anyhow!("expected comma or object end")),
+            }
+        }
+    }
+
+    fn parse_root(&mut self) -> Result<Value> {
+        self.consume_ws();
+        let value = if self.peek() == Some(b'{') {
+            self.parse_object()?
+        } else {
+            self.parse_scalar()?
+        };
+        self.consume_ws();
+        if self.pos != self.input.len() {
+            return Err(anyhow!("trailing data after json value"));
+        }
+        Ok(value)
+    }
 }
 
 fn bounded_json_value(body: &str, max_bytes: usize) -> Result<Value> {
     if body.len() > max_bytes {
         return Err(anyhow!("json body exceeds {max_bytes} bytes"));
     }
-    if !json_nesting_within_bounds(body, UI_JSON_MAX_DEPTH) {
-        return Err(anyhow!("json nesting exceeds {UI_JSON_MAX_DEPTH} levels"));
-    }
-    Ok(serde_json::from_str(body)?)
+    StrictJsonParser::new(body).parse_root()
 }
 
 async fn create_session(
