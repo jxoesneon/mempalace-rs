@@ -2506,6 +2506,7 @@ dependencies = [
  "dialoguer",
  "encoding_rs",
  "fastembed",
+ "flate2",
  "futures",
  "hex",
  "hyper",
