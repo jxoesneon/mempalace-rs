@@ -308,6 +308,138 @@ fn project_config_filename_resolution_matches_upstream_order() {
     );
 }
 
+#[test]
+fn structured_project_wing_falls_back_to_directory_wing_without_fatal() {
+    let temp = tempfile::tempdir().unwrap();
+    for (dirname, wing_yaml, expected) in [
+        ("wing-list", "wing: [a, b]\n", "wing_list"),
+        ("wing-map", "wing: {a: 1}\n", "wing_map"),
+    ] {
+        let project = temp.path().join(dirname);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("mempalace.yaml"),
+            format!("{}rooms:\n  - name: general\n", wing_yaml),
+        )
+        .unwrap();
+
+        let resolved = resolve_project_config(&project).unwrap();
+        assert_eq!(resolved.effective_wing(), expected);
+    }
+}
+
+#[test]
+fn scalar_project_wing_values_follow_upstream_project_wing_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let numeric = temp.path().join("numeric-project");
+    std::fs::create_dir_all(&numeric).unwrap();
+    std::fs::write(numeric.join("mempalace.yaml"), "wing: 2024\nrooms: []\n").unwrap();
+    assert_eq!(
+        resolve_project_config(&numeric).unwrap().effective_wing(),
+        "2024"
+    );
+
+    let empty = temp.path().join("My-Project");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(empty.join("mempalace.yaml"), "wing: ''\nrooms: []\n").unwrap();
+    assert_eq!(
+        resolve_project_config(&empty).unwrap().effective_wing(),
+        "my_project"
+    );
+}
+
+#[test]
+fn valid_project_room_names_are_kept_exactly() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("valid-rooms");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("mempalace.yaml"),
+        "wing: valid_rooms\nrooms:\n  - name: general\n  - name: Backend API\n  - name: release-3.6.0\n  - name: résumé\n  - name: 日本語\n",
+    )
+    .unwrap();
+
+    let resolved = resolve_project_config(&project).unwrap();
+    let names: Vec<&str> = resolved
+        .project
+        .rooms
+        .iter()
+        .map(|room| room.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "general",
+            "Backend API",
+            "release-3.6.0",
+            "résumé",
+            "日本語"
+        ]
+    );
+}
+
+#[test]
+fn malformed_project_rooms_are_skipped_individually_without_fatal() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("rooms-project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("mempalace.yaml"),
+        r#"wing: rooms_wing
+rooms:
+  - name: [a, b]
+  - name: {a: 1}
+  - keywords: [missing_name]
+  - plain
+  - name: +++
+  - name: kept
+    keywords: [keep]
+"#,
+    )
+    .unwrap();
+
+    let resolved = resolve_project_config(&project).unwrap();
+    assert_eq!(resolved.project.rooms.len(), 1);
+    assert_eq!(resolved.project.rooms[0].name, "kept");
+    assert_eq!(
+        detect_room_with_rooms(
+            &project.join("kept").join("notes.txt"),
+            "no keyword match",
+            &resolved.rooms_or_default(),
+            &project,
+        ),
+        "kept"
+    );
+}
+
+#[test]
+fn non_list_rooms_key_is_tolerated_without_blocking_mining_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("non-list-rooms");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("mempalace.yaml"), "wing: w\nrooms: nope\n").unwrap();
+
+    let resolved = resolve_project_config(&project).unwrap();
+    assert_eq!(resolved.effective_wing(), "w");
+    assert!(resolved.project.rooms.is_empty());
+    assert_eq!(resolved.rooms_or_default()[0].name, "general");
+}
+
+#[test]
+fn single_string_exclude_patterns_coerce_to_one_element_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("exclude-project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("mempalace.yaml"),
+        "wing: exclude_wing\nexclude_patterns: secret/\nrooms: []\n",
+    )
+    .unwrap();
+
+    let resolved = resolve_project_config(&project).unwrap();
+    assert_eq!(resolved.project.exclude_patterns, vec!["secret/"]);
+}
+
 async fn mock_embeddings(Json(payload): Json<Value>) -> Json<Value> {
     let input_count = payload
         .get("input")
@@ -430,6 +562,71 @@ exclude_patterns:
     assert!(!rows
         .iter()
         .any(|(_, _, source)| source.contains("hidden.txt")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_mining_bad_room_names_do_not_cost_files_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = start_mock_embedding_server().await;
+    let config = mining_config(temp.path(), &base_url);
+    let project = temp.path().join("proj");
+    let cpp = project.join("c++");
+    std::fs::create_dir_all(&cpp).unwrap();
+    std::fs::write(
+        project.join("mempalace.yaml"),
+        r#"wing: bad_rooms_wing
+rooms:
+  - name: c++
+    keywords: [c++]
+  - name: +++
+    keywords: [alpha]
+"#,
+    )
+    .unwrap();
+    let body = "A line long enough for the miner to keep as a drawer.\n".repeat(5);
+    std::fs::write(cpp.join("a.md"), &body).unwrap();
+    std::fs::write(project.join("b.md"), format!("alpha {}", body)).unwrap();
+
+    let storage = Storage::open_for_config(&config).unwrap();
+    let report = mine_project_with_options(
+        project.to_str().unwrap(),
+        &storage,
+        &config,
+        ProjectMineOptions {
+            use_project_scanner: false,
+            write_routing_policy: Some(WriteRoutingPolicy::Direct),
+            ..ProjectMineOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.files_scanned, 2);
+
+    let conn = Connection::open(config.vectors_db_path()).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT source_file, room FROM memories")
+        .unwrap();
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let mut a_rooms: Vec<&str> = rows
+        .iter()
+        .filter(|(source, _)| source.ends_with("a.md"))
+        .map(|(_, room)| room.as_str())
+        .collect();
+    a_rooms.sort_unstable();
+    a_rooms.dedup();
+    let mut b_rooms: Vec<&str> = rows
+        .iter()
+        .filter(|(source, _)| source.ends_with("b.md"))
+        .map(|(_, room)| room.as_str())
+        .collect();
+    b_rooms.sort_unstable();
+    b_rooms.dedup();
+    assert_eq!(a_rooms, vec!["c"]);
+    assert_eq!(b_rooms, vec!["general"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
