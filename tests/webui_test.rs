@@ -153,17 +153,6 @@ async fn webui_shell_and_api_require_auth_and_cookie_login_works() {
         .expect("app js text")
         .contains("/api/drawers"));
 
-    let ping = client
-        .post(format!("{base}/api/ping"))
-        .bearer_auth("webui-test-token")
-        .json(&json!({}))
-        .send()
-        .await
-        .expect("ping response");
-    assert_eq!(ping.status(), StatusCode::OK);
-    let ping: Value = ping.json().await.expect("ping json");
-    assert_eq!(ping["data"]["hub_connected"], true);
-
     let refusal = client
         .post(format!("{base}/mcp"))
         .bearer_auth("webui-test-token")

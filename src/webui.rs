@@ -900,24 +900,6 @@ async fn diary_data(state: &ServeState, input: &Value) -> Result<Value> {
     }))
 }
 
-async fn ping_data(_state: &ServeState, _input: &Value) -> Result<Value> {
-    Ok(json!({
-        "ok": true,
-        "version": env!("CARGO_PKG_VERSION"),
-        "vector_warm": true,
-        "hub_connected": true,
-    }))
-}
-
-async fn unload_data(_state: &ServeState, _input: &Value) -> Result<Value> {
-    Ok(json!({
-        "ok": true,
-        "unloaded": false,
-        "vector_warm": true,
-        "integrated_server": true,
-    }))
-}
-
 macro_rules! api_pair {
     ($get_name:ident, $post_name:ident, $data_fn:ident) => {
         async fn $get_name(
@@ -947,8 +929,6 @@ macro_rules! api_pair {
     };
 }
 
-api_pair!(ping_get, ping_post, ping_data);
-api_pair!(unload_get, unload_post, unload_data);
 api_pair!(overview_get, overview_post, overview_data);
 api_pair!(search_get, search_post, search_data);
 api_pair!(drawers_get, drawers_post, drawers_data);
@@ -974,8 +954,6 @@ pub(crate) fn add_routes(router: Router<Arc<ServeState>>) -> Router<Arc<ServeSta
         .route("/ui/logo.svg", get(logo_svg))
         .route("/preload.js", get(preload_js))
         .route("/ui/preload.js", get(preload_js))
-        .route("/api/ping", get(ping_get).post(ping_post))
-        .route("/api/unload", get(unload_get).post(unload_post))
         .route("/api/overview", get(overview_get).post(overview_post))
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/drawers", get(drawers_get).post(drawers_post))
